@@ -8,7 +8,12 @@ export interface ClientSessionInfo {
   kind: "guest" | "sandbox" | "seller";
   name?: string;
   slug?: string | null;
+  email?: string | null;
   isSandbox?: boolean;
+  isAdmin?: boolean;
+  accountStatus?: "active" | "suspended";
+  aiSuspended?: boolean;
+  suspendedReason?: string | null;
   workspaceMode?: WorkspaceMode;
   proCategory?: ProCategory | null;
 }

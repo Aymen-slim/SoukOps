@@ -37,6 +37,17 @@ export async function POST(request: Request) {
       admin.from("merchants").select(cols).eq("owner_user_id", signed.data.user.id).maybeSingle(),
     );
     if (existing) {
+      if (existing.account_status === "suspended") {
+        await supabase.auth.signOut().catch(() => undefined);
+        return NextResponse.json(
+          {
+            error: existing.suspended_reason
+              ? `Account suspended: ${existing.suspended_reason}`
+              : "This account has been suspended by an administrator.",
+          },
+          { status: 403 },
+        );
+      }
       workspaceMode = existing.workspace_mode;
     } else {
       const slug = await slugFromEmail(admin, email);

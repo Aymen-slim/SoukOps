@@ -7,6 +7,7 @@ import { LogOut01, RefreshCw01, ShieldTick } from "@untitledui/icons";
 import { invalidateDashboardUrl } from "@/app/dashboard/use-poll";
 import { Badge } from "@/components/base/badges/badges";
 import { Button } from "@/components/base/buttons/button";
+import { ChangePasswordCard } from "@/components/account/change-password-card";
 import { Alert } from "@/components/foundations/alert/alert";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/foundations/card/card";
 import { invalidateClientSession, useSessionInfo } from "@/lib/auth/client-session";
@@ -114,6 +115,7 @@ export default function ProSettingsPage() {
         </Card>
       </div>
 
+      <ChangePasswordCard />
       <Card>
         <CardContent className="flex flex-wrap items-center justify-between gap-3 py-4">
           <div className="flex flex-wrap items-center gap-3">

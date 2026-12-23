@@ -24,6 +24,19 @@ export async function requireMerchant(): Promise<
   if (!merchant) {
     return { error: NextResponse.json({ error: "Sign in to open your shop." }, { status: 401 }) };
   }
+  if (merchant.account_status === "suspended") {
+    return {
+      error: NextResponse.json(
+        {
+          error: merchant.suspended_reason
+            ? `Account suspended: ${merchant.suspended_reason}`
+            : "This account has been suspended by an administrator.",
+          code: "ACCOUNT_SUSPENDED",
+        },
+        { status: 403 },
+      ),
+    };
+  }
   return { supabase, merchant };
 }
 

@@ -11,6 +11,7 @@ import { Label } from "@/components/base/input/label";
 import { NativeSelect } from "@/components/base/select/select-native";
 import { RadioButton, RadioGroup } from "@/components/base/radio-buttons/radio-buttons";
 import { Table, TableCard } from "@/components/application/table/table";
+import { ChangePasswordCard } from "@/components/account/change-password-card";
 import { Alert } from "@/components/foundations/alert/alert";
 import { Modal } from "@/components/foundations/modal/modal";
 import { invalidateClientSession } from "@/lib/auth/client-session";
@@ -262,6 +263,7 @@ export function SettingsClient() {
           </Table>
         </TableCard.Root>
       </div>
+      <ChangePasswordCard />
     </div>
   );
 }

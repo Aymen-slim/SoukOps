@@ -33,8 +33,33 @@ function enforceWorkspaceTrack(request: NextRequest, response: NextResponse): Ne
 }
 
 export async function proxy(request: NextRequest) {
+  // Supabase may use the configured site root when the requested callback
+  // isn't allowlisted. Forward only the recovery parameters, never a next URL.
+  if (request.nextUrl.pathname === "/") {
+    const params = request.nextUrl.searchParams;
+    const code = params.get("code");
+    const hash = params.get("token_hash");
+    const dest = request.nextUrl.clone();
+    dest.search = "";
+    dest.pathname = "/auth/callback";
+    if (code) {
+      dest.searchParams.set("code", code);
+    } else if (hash && params.get("type") === "recovery") {
+      dest.searchParams.set("token_hash", hash);
+      dest.searchParams.set("type", "recovery");
+    } else if (params.get("error_code") === "otp_expired" || params.get("error") === "access_denied") {
+      dest.pathname = "/reset-password";
+      dest.searchParams.set("error", "link_expired");
+    } else {
+      return NextResponse.next();
+    }
+    return NextResponse.redirect(dest, { headers: { "Cache-Control": "no-store" } });
+  }
+
+  const isAdminPath =
+    request.nextUrl.pathname === "/admin" || request.nextUrl.pathname.startsWith("/admin/");
   const sandbox = readSandboxId(request.cookies.get("wassalha_sandbox")?.value);
-  if (sandbox) {
+  if (sandbox && !isAdminPath) {
     return enforceWorkspaceTrack(request, NextResponse.next({ request }));
   }
 
@@ -74,5 +99,5 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/dashboard/:path*", "/pro/:path*"],
+  matcher: ["/", "/dashboard/:path*", "/pro/:path*", "/admin/:path*"],
 };

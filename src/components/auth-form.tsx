@@ -39,12 +39,14 @@ function AuthFormWithParams({ mode }: { mode: "login" | "signup" }) {
   const initialTrack: WorkspaceMode = isWorkspaceMode(trackParam) ? trackParam : "ecommerce";
   const initialPreset: ProCategory = isProCategory(presetParam) ? presetParam : "creator";
   const initialNext = params.get("next") ?? "";
+  const resetOk = params.get("reset") === "ok";
   return (
     <AuthFormInner
       mode={mode}
       initialTrack={initialTrack}
       initialPreset={initialPreset}
       initialNext={initialNext}
+      resetOk={resetOk}
     />
   );
 }
@@ -54,11 +56,13 @@ function AuthFormInner({
   initialTrack,
   initialPreset,
   initialNext,
+  resetOk = false,
 }: {
   mode: "login" | "signup";
   initialTrack: WorkspaceMode;
   initialPreset: ProCategory;
   initialNext: string;
+  resetOk?: boolean;
 }) {
   const router = useRouter();
   const errorRef = useRef<HTMLDivElement>(null);
@@ -108,7 +112,7 @@ function AuthFormInner({
     invalidateClientSession();
     const resolvedMode: WorkspaceMode = body?.workspaceMode ?? (signup ? workspaceMode : "ecommerce");
     const fallbackDest = body?.redirectTo ?? (resolvedMode === "pro" ? "/pro" : "/dashboard");
-    const safeNext = initialNext.startsWith("/") && !initialNext.startsWith("//") ? initialNext : "";
+    const safeNext = /^\/(?!\/)/.test(initialNext) && !/[\\\t\r\n]/.test(initialNext) ? initialNext : "";
     const dest =
       safeNext && !resolveWorkspaceRedirect(safeNext, resolvedMode) ? safeNext : fallbackDest;
     router.push(dest);
@@ -157,6 +161,11 @@ function AuthFormInner({
           className="flex flex-col gap-4 border border-[#E4E4E7] bg-white p-6"
           noValidate
         >
+          {resetOk && !signup && !error ? (
+            <p role="status" className="text-sm font-medium text-[#065F46]">
+              Password updated. Log in with your new password.
+            </p>
+          ) : null}
           {error ? (
             <div
               ref={errorRef}
@@ -274,6 +283,11 @@ function AuthFormInner({
             aria-describedby={error ? "auth-error" : undefined}
             inputClassName="min-h-11 text-base"
           />
+          {!signup ? (
+            <Link href="/forgot-password" className="self-end text-sm font-medium text-[#15704C] underline">
+              Forgot password?
+            </Link>
+          ) : null}
           <Button type="submit" className="min-h-11 font-mono text-xs uppercase tracking-[0.06em]" isDisabled={busy} isLoading={busy} showTextWhileLoading>
             {busy
               ? "Please wait…"

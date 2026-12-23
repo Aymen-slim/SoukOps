@@ -25,8 +25,12 @@ function WorkspaceGateInner({ expected }: { expected: WorkspaceMode }) {
   const router = useRouter();
 
   useEffect(() => {
-    if (!session?.authenticated || !session.workspaceMode) return;
-    if (session.workspaceMode === expected) return;
+    if (!session?.authenticated) return;
+    if (session.accountStatus === "suspended") {
+      router.replace("/suspended");
+      return;
+    }
+    if (!session.workspaceMode || session.workspaceMode === expected) return;
     const target = resolveWorkspaceRedirect(pathname, session.workspaceMode);
     if (target) router.replace(target);
   }, [expected, pathname, router, session]);
