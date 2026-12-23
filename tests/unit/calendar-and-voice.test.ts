@@ -70,8 +70,8 @@ import type { ProCategory, ProProfileRow, ProServiceRow } from "@/lib/pro/types"
 beforeEach(() => {
   sparkJsonMock.mockReset();
   sparkTextMock.mockReset();
-  sendTextMock.mockReset().mockResolvedValue(undefined);
-  sendPinLinkMock.mockReset().mockResolvedValue(undefined);
+  sendTextMock.mockReset().mockResolvedValue({ ok: true, status: "simulated" });
+  sendPinLinkMock.mockReset().mockResolvedValue({ ok: true, status: "simulated" });
   geminiTranscribeMock.mockReset();
 });
 

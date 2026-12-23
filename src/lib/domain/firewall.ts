@@ -7,14 +7,14 @@
 export function extractAmountsMillimes(reply: string): number[] {
   const amounts: number[] = [];
   // "171DT", "171 dt", "171,500 DT", "171.5DT"
-  const dtPattern = /(\d{1,6})(?:[.,](\d{1,3}))?\s*(?:dt|dinar)/gi;
+  const dtPattern = /(\d{1,12})(?:[.,](\d{1,3}))?\s*(?:dt|dinar)/gi;
   for (const match of reply.matchAll(dtPattern)) {
     const dinars = Number(match[1]);
     const fraction = match[2] ? Number(match[2].padEnd(3, "0")) : 0;
     amounts.push(dinars * 1000 + fraction);
   }
   // "170 alf" = 170 DT (170 thousand millimes)
-  const alfPattern = /(\d{1,6})\s*alf\b/gi;
+  const alfPattern = /(\d{1,12})\s*alf\b/gi;
   for (const match of reply.matchAll(alfPattern)) {
     amounts.push(Number(match[1]) * 1000);
   }

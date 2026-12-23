@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { getServerEnv } from "@/lib/env";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { insertOut } from "./simulator";
+import { checkReplyWindow, DeliveryError, GRAPH_BASE, GRAPH_VERSION, postMessage, recordAccepted } from "./delivery";
 import type { ChannelAdapter, ChannelButton } from "./types";
 import { buildTokenExchangeUrl } from "./whatsapp";
 
@@ -9,12 +9,8 @@ import { buildTokenExchangeUrl } from "./whatsapp";
  * Messenger + Instagram channels: same one-click pattern as WhatsApp.
  * The seller logs in with Facebook (same Meta app), picks his Page, and we
  * store the Page access token on the merchant row (migration 0003, secret
- * key only, never returned to the browser) with env fallback. Outbound
- * mirrors every send into `messages`, then posts to the Graph API.
- * Graph failures are logged, never thrown.
+ * key only, never returned to the browser). Replies require this linked account.
  */
-
-const GRAPH_BASE = "https://graph.facebook.com/v21.0";
 
 export type FacebookPlatform = "messenger" | "instagram";
 
@@ -121,7 +117,7 @@ export function buildOAuthDialogUrl(input: {
   } else if (input.scope) {
     params.set("scope", input.scope);
   }
-  return `https://www.facebook.com/v21.0/dialog/oauth?${params.toString()}`;
+  return `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth?${params.toString()}`;
 }
 
 export interface FacebookPageOption {
@@ -280,17 +276,6 @@ export function buildQuickReplies(buttons: ChannelButton[]) {
   }));
 }
 
-async function graphPost(url: string, body: unknown): Promise<void> {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const data = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
-    throw new Error(`Graph send ${res.status}: ${data?.error?.message ?? "unknown"}`);
-  }
-}
 
 async function recipientFor(
   supabase: Admin,
@@ -301,6 +286,7 @@ async function recipientFor(
     .from("conversations")
     .select("merchant_id, customer_id")
     .eq("id", conversationId)
+    .eq("channel", platform)
     .maybeSingle();
   if (!conversation?.customer_id) return null;
   const merchantId = conversation.merchant_id as string;
@@ -309,15 +295,16 @@ async function recipientFor(
     .from("customers")
     .select("messenger_psid, instagram_scoped_id")
     .eq("id", conversation.customer_id as string)
+    .eq("merchant_id", merchantId)
     .maybeSingle();
   const to = (customer?.[column] as string | null | undefined) ?? null;
   if (!to) return null;
   if (platform === "messenger") {
     const config = await resolveMessengerConfig(supabase, merchantId);
-    return config ? { to, token: config.accessToken, pageId: config.pageId } : null;
+    return config?.source === "database" ? { to, token: config.accessToken, pageId: config.pageId } : null;
   }
   const config = await resolveInstagramConfig(supabase, merchantId);
-  return config ? { to, token: config.accessToken, igUserId: config.igUserId } : null;
+  return config?.source === "database" ? { to, token: config.accessToken, igUserId: config.igUserId } : null;
 }
 
 async function signedMediaUrl(supabase: Admin, mediaPath: string): Promise<string | null> {
@@ -328,57 +315,32 @@ async function signedMediaUrl(supabase: Admin, mediaPath: string): Promise<strin
   return data?.signedUrl ?? null;
 }
 
-function makeFacebookAdapter(platform: FacebookPlatform): ChannelAdapter {
-  async function send(conversationId: string, build: (to: string) => unknown, needsIgPath: boolean): Promise<void> {
-    try {
-      const supabase = createAdminClient();
-      const recipient = await recipientFor(supabase, conversationId, platform);
-      if (!recipient) return;
-      const url =
-        platform === "instagram" && needsIgPath
-          ? `${GRAPH_BASE}/${recipient.igUserId}/messages?access_token=${recipient.token}`
-          : `${GRAPH_BASE}/me/messages?access_token=${recipient.token}`;
-      await graphPost(url, build(recipient.to));
-    } catch (err) {
-      console.error(`[${platform}] send failed for ${conversationId}:`, err instanceof Error ? err.message : err);
-    }
+export function makeFacebookAdapter(platform: FacebookPlatform, beforeSend: () => Promise<void>): ChannelAdapter {
+  async function send(id: string, message: object, kind: string, body: string, mediaPath?: string) {
+    const db = createAdminClient();
+    const recipient = await recipientFor(db, id, platform);
+    if (!recipient) throw new DeliveryError("unavailable");
+    await checkReplyWindow(db, id);
+    await beforeSend();
+    const externalId = await postMessage(recipient.igUserId ?? "me", recipient.token, {
+      recipient: { id: recipient.to }, message,
+    });
+    await recordAccepted(id, externalId, kind, body, mediaPath);
   }
 
   return {
-    async sendText(conversationId, text) {
-      await insertOut(conversationId, "text", text);
-      await send(conversationId, (to) => ({ recipient: { id: to }, message: { text } }), true);
+    sendText: (id, text) => send(id, { text }, "text", text),
+    async sendImage(id, mediaPath, caption) {
+      const link = await signedMediaUrl(createAdminClient(), mediaPath).catch(() => null);
+      if (!link) throw new DeliveryError("media");
+      if (caption) await send(id, { text: caption }, "text", caption);
+      const attachment = { type: "image", payload: { url: link, is_reusable: false } };
+      await send(id, { attachment }, "image", "", mediaPath);
     },
-    async sendImage(conversationId, mediaPath, caption) {
-      await insertOut(conversationId, "image", caption ?? "", mediaPath);
-      const supabase = createAdminClient();
-      const link = await signedMediaUrl(supabase, mediaPath).catch(() => null);
-      if (!link) return;
-      if (caption) await send(conversationId, (to) => ({ recipient: { id: to }, message: { text: caption } }), true);
-      await send(
-        conversationId,
-        (to) => ({ recipient: { id: to }, message: { attachment: { type: "image", payload: { url: link, is_reusable: false } } } }),
-        true,
-      );
-    },
-    async sendButtons(conversationId, text, buttons) {
-      await insertOut(conversationId, "buttons", JSON.stringify({ text, buttons }));
-      await send(
-        conversationId,
-        (to) => ({ recipient: { id: to }, message: { text, quick_replies: buildQuickReplies(buttons) } }),
-        true,
-      );
-    },
-    async sendLocationRequest(conversationId, text) {
-      await insertOut(conversationId, "location_request", text);
-      await send(conversationId, (to) => ({ recipient: { id: to }, message: { text } }), true);
-    },
-    async sendPinLink(conversationId, url, text) {
-      await insertOut(conversationId, "pin_link", JSON.stringify({ text, url }));
-      await send(conversationId, (to) => ({ recipient: { id: to }, message: { text: `${text}\n${url}` } }), true);
-    },
+    sendButtons: (id, text, buttons) =>
+      send(id, { text, quick_replies: buildQuickReplies(buttons) }, "buttons", JSON.stringify({ text, buttons })),
+    sendLocationRequest: (id, text) => send(id, { text }, "location_request", text),
+    sendPinLink: (id, url, text) =>
+      send(id, { text: `${text}\n${url}` }, "pin_link", JSON.stringify({ text, url })),
   };
 }
-
-export const messengerAdapter: ChannelAdapter = makeFacebookAdapter("messenger");
-export const instagramAdapter: ChannelAdapter = makeFacebookAdapter("instagram");

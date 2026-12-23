@@ -9,8 +9,10 @@ import {
 } from "@/lib/calendar/calendar-store";
 import {
   findCalendarConflicts,
+  findNextAvailableSlots,
   parseDurationMinutes,
   parseRequestedDateToSlot,
+  type OpenCalendarSlot,
 } from "@/lib/calendar/date-parser";
 import { pushEventToGoogleCalendar } from "@/lib/calendar/google-calendar";
 import { channelAdapter } from "@/lib/channels";
@@ -21,6 +23,13 @@ import {
   resolveControlledReplyLanguage,
   type WorkspaceAiControls,
 } from "@/lib/context/ai-controls";
+import {
+  buildHonestUnknownReply,
+  passesKnowledgeGroundGuardrail,
+  recordKnowledgeGap,
+  resolveKnowledgeGap,
+  type DetectedKnowledgeGap,
+} from "@/lib/context/knowledge-gaps";
 import { loadProKnowledgePacket, loadRecentConversationHistory } from "@/lib/context/workspace-context";
 import {
   DERJA_GLOSSARY,
@@ -45,6 +54,21 @@ import { logEvent } from "@/lib/pipeline/events";
 import { asrBias } from "@/lib/pipeline/seller-voice";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { dispatchProAlertNotifications } from "./notify";
+import {
+  asksForAvailabilitySlots,
+  buildNonSalesyProReply,
+  computeProLeadScore,
+  findLowerTierAlternativeService,
+  isCasualGreetingOrConnect,
+  isClinicInformationQuestion,
+  passesNonSalesyGuardrail,
+  PRICE_ASK_REGEX as PRICE_QUESTION_PATTERN,
+  resolveProConversationPosture,
+  selectProgressiveIntakeFields,
+  type CapabilityFitStatus,
+} from "./posture";
+import { leadSchema, propertyTurn } from "./property";
+import { checkoutHosts, propertiesFor } from "./property-store";
 import { getProPreset } from "./presets";
 import {
   buildMedicalBoundaryReply,
@@ -63,6 +87,8 @@ import {
 import {
   isProCategory,
   type ProCategory,
+  type ProConversationPosture,
+  type ProLeadStage,
   type ProProfileRow,
   type ProServiceRow,
   type ServiceInquiryStatus,
@@ -88,6 +114,15 @@ export interface ProConversationRow {
   updated_at: string;
 }
 
+const knowledgeGapZod = z
+  .object({
+    isUnknown: z.boolean(),
+    topicKey: z.string().nullable(),
+    questionSummary: z.string().nullable(),
+  })
+  .optional()
+  .default({ isUnknown: false, topicKey: null, questionSummary: null });
+
 export const proUnderstandSchema = z.object({
   intent: z.enum([
     "service_inquiry",
@@ -95,6 +130,9 @@ export const proUnderstandSchema = z.object({
     "ask_location",
     "brand_opportunity",
     "fan_message",
+    "casual_chat",
+    "general_question",
+    "capability_check",
     "medical_emergency",
     "angry_or_human",
     "greeting",
@@ -109,6 +147,9 @@ export const proUnderstandSchema = z.object({
   deliverablesRequested: z.string().nullable(),
   proposedBudgetMillimes: z.number().int().nullable(),
   asksDiscountOrGifted: z.boolean(),
+  wantsToBookOrBuy: z.boolean().optional().default(false),
+  requestedCapabilityOutsideServices: z.boolean().optional().default(false),
+  knowledgeGap: knowledgeGapZod,
   flags: z.object({
     isMedicalEmergency: z.boolean(),
     asksMedicalDiagnosisOrPrescription: z.boolean(),
@@ -119,6 +160,11 @@ export const proUnderstandSchema = z.object({
 });
 
 export type ProUnderstanding = z.infer<typeof proUnderstandSchema>;
+export type ProUnderstandingInput = Omit<
+  ProUnderstanding,
+  "wantsToBookOrBuy" | "requestedCapabilityOutsideServices" | "knowledgeGap"
+> &
+  Partial<Pick<ProUnderstanding, "wantsToBookOrBuy" | "requestedCapabilityOutsideServices" | "knowledgeGap">>;
 
 export const proUnifiedTurnSchema = proUnderstandSchema.extend({
   replyText: z.string().nullable(),
@@ -141,6 +187,9 @@ export const proUnderstandJsonSchema: Record<string, unknown> = {
     "deliverablesRequested",
     "proposedBudgetMillimes",
     "asksDiscountOrGifted",
+    "wantsToBookOrBuy",
+    "requestedCapabilityOutsideServices",
+    "knowledgeGap",
     "flags",
   ],
   properties: {
@@ -152,6 +201,9 @@ export const proUnderstandJsonSchema: Record<string, unknown> = {
         "ask_location",
         "brand_opportunity",
         "fan_message",
+        "casual_chat",
+        "general_question",
+        "capability_check",
         "medical_emergency",
         "angry_or_human",
         "greeting",
@@ -167,6 +219,18 @@ export const proUnderstandJsonSchema: Record<string, unknown> = {
     deliverablesRequested: nullableString,
     proposedBudgetMillimes: { type: ["integer", "null"] },
     asksDiscountOrGifted: { type: "boolean" },
+    wantsToBookOrBuy: { type: "boolean" },
+    requestedCapabilityOutsideServices: { type: "boolean" },
+    knowledgeGap: {
+      type: "object",
+      additionalProperties: false,
+      required: ["isUnknown", "topicKey", "questionSummary"],
+      properties: {
+        isUnknown: { type: "boolean" },
+        topicKey: nullableString,
+        questionSummary: nullableString,
+      },
+    },
     flags: {
       type: "object",
       additionalProperties: false,
@@ -208,6 +272,9 @@ const EMPTY_PRO_UNDERSTANDING: ProUnderstanding = {
   deliverablesRequested: null,
   proposedBudgetMillimes: null,
   asksDiscountOrGifted: false,
+  wantsToBookOrBuy: false,
+  requestedCapabilityOutsideServices: false,
+  knowledgeGap: { isUnknown: false, topicKey: null, questionSummary: null },
   flags: {
     isMedicalEmergency: false,
     asksMedicalDiagnosisOrPrescription: false,
@@ -541,7 +608,7 @@ export function parseProBudgetMillimes(text: string): number | null {
  */
 export function applyProDeterministicFallbacks(
   text: string,
-  base: ProUnderstanding,
+  base: ProUnderstandingInput,
   services: ProServiceRow[],
   preset: ProCategory,
 ): ProUnderstanding {
@@ -573,7 +640,7 @@ export function applyProDeterministicFallbacks(
     intent = "medical_emergency";
   } else if (ANGRY_OR_HUMAN_PATTERN.test(clean) || base.flags.insultOrAngry || base.flags.wantsHuman) {
     intent = "angry_or_human";
-  } else if (LOCATION_ASK_PATTERN.test(clean) && intent === "other") {
+  } else if (LOCATION_ASK_PATTERN.test(clean) && (intent === "other" || intent === "general_question")) {
     intent = "ask_location";
   } else if (asksDiscount || (budget !== null && matchedServiceIndex !== null)) {
     intent = intent === "brand_opportunity" ? "brand_opportunity" : "rate_negotiation";
@@ -587,6 +654,16 @@ export function applyProDeterministicFallbacks(
     !BRAND_OPPORTUNITY_PATTERN.test(clean)
   ) {
     intent = "fan_message";
+  } else if (
+    (intent === "other" || intent === "greeting") &&
+    matchedServiceIndex === null &&
+    budget === null &&
+    date === null &&
+    phone === null &&
+    !BRAND_OPPORTUNITY_PATTERN.test(clean) &&
+    isCasualGreetingOrConnect(clean)
+  ) {
+    intent = intent === "greeting" ? "greeting" : "casual_chat";
   } else if (
     intent === "other" &&
     (matchedServiceIndex !== null || date !== null || location !== null || phone !== null)
@@ -604,6 +681,17 @@ export function applyProDeterministicFallbacks(
     ((preset === "creator" || preset === "cameraman") && BRAND_OPPORTUNITY_PATTERN.test(clean)) ||
     (budget !== null && budget >= 700_000);
 
+  const clinicQuestion = preset === "doctor" && isClinicInformationQuestion(clean) && !asksDiscount && budget === null;
+  const wantsToBookOrBuy = !clinicQuestion && (
+    base.wantsToBookOrBuy === true ||
+    intent === "service_inquiry" ||
+    intent === "rate_negotiation" ||
+    intent === "brand_opportunity" ||
+    matchedServiceIndex !== null ||
+    budget !== null ||
+    phone !== null ||
+    date !== null);
+
   return {
     ...base,
     intent,
@@ -615,6 +703,9 @@ export function applyProDeterministicFallbacks(
     scopeSummary,
     proposedBudgetMillimes: budget,
     asksDiscountOrGifted: asksDiscount,
+    wantsToBookOrBuy,
+    requestedCapabilityOutsideServices: base.requestedCapabilityOutsideServices === true,
+    knowledgeGap: base.knowledgeGap ?? { isUnknown: false, topicKey: null, questionSummary: null },
     flags: {
       isMedicalEmergency: preset === "doctor" && (redFlag.isEmergency || base.flags.isMedicalEmergency),
       asksMedicalDiagnosisOrPrescription:
@@ -626,8 +717,6 @@ export function applyProDeterministicFallbacks(
   };
 }
 
-const PRICE_QUESTION_PATTERN =
-  /\b(?:b9addech|b9adech|combien|prix|tarif|soum|rate|price|how\s+much|devis|budget|forfait|pack)\b|بقداش|سعر|شحال/i;
 
 /**
  * Single unified Gemini call: extracts structured intake/opportunity signals AND writes
@@ -649,6 +738,8 @@ export async function understandAndReplyProTurn(req: {
   calendarHint?: string | null;
   activeService?: ProServiceRow | null;
   controls?: WorkspaceAiControls;
+  posture?: ProConversationPosture;
+  capabilityFit?: CapabilityFitStatus;
   conversationId?: string;
 }): Promise<{ understanding: ProUnderstanding; replyText: string | null }> {
   const priorContextParts: string[] = [];
@@ -677,17 +768,23 @@ export async function understandAndReplyProTurn(req: {
     knowledgeBlock: req.knowledgeBlock,
     conversationHistory: req.conversationHistory,
     controls: req.controls,
+    posture: req.posture,
+    capabilityFit: req.capabilityFit,
   });
 
   const system = [
     stylePrompt,
     "",
     "TASK: Return strictly the JSON schema with BOTH:",
-    "1) Structured extraction fields (intent, matchedServiceIndex 0-based from the services list or null, clientName, clientPhone, requestedDate, locationOrVenue, scopeSummary, deliverablesRequested, proposedBudgetMillimes in integer millimes where 1 DT = 1000, asksDiscountOrGifted, flags).",
+    "1) Structured extraction fields (intent, matchedServiceIndex 0-based from the services list or null, clientName, clientPhone, requestedDate, locationOrVenue, scopeSummary, deliverablesRequested, proposedBudgetMillimes in integer millimes where 1 DT = 1000, asksDiscountOrGifted, wantsToBookOrBuy, requestedCapabilityOutsideServices, knowledgeGap, flags).",
+    "   - intent: use 'casual_chat' or 'greeting' when the sender just wants to chat/connect/say hi; 'general_question' when they only ask an informational question (no booking intent); 'capability_check' when they ask what you do or if you offer a specific service; 'service_inquiry'/'rate_negotiation'/'brand_opportunity' ONLY when they clearly want a service, quote, booking, or collab.",
+    "   - wantsToBookOrBuy: true only for a clear request to proceed. Asking about a fee, opening hours or location alone is informational.",
+    "   - requestedCapabilityOutsideServices: true when the sender asks for a service/capability NOT covered by the Active Services or Bio.",
+    "   - knowledgeGap: set isUnknown=true with a short snake_case topicKey (e.g. 'insurance_cnam', 'parking', 'sunday_hours', 'raw_files') and plain-English questionSummary whenever the sender asks a concrete factual/policy/capability question whose answer is NOT explicitly present in Full Workspace Knowledge above. Otherwise isUnknown=false and null fields.",
     "   - flags.isMedicalEmergency: true ONLY for life-threatening symptoms (chest pain, breathing difficulty, severe bleeding, unconsciousness, stroke, infant emergency).",
     "   - flags.asksMedicalDiagnosisOrPrescription: true when a patient asks a doctor to diagnose or prescribe medication over DM.",
     "   - Use null for any unstated intake field. Never invent client info.",
-    "2) replyText: Your natural, human-sounding reply to this client following the exact Language Directive, Message Length, Conversational Style, and Emoji rules above, answering their question directly using the Full Workspace Knowledge, Calendar Schedule & Live Updates. Do NOT re-ask fields already in Prior conversation context. Never invent prices or quote below allowed amounts.",
+    "2) replyText: Your natural, human-sounding reply following the exact Conversation Posture, Strict Knowledge-Only Rule, Language Directive, Message Length, Conversational Style, and Emoji rules above. If knowledgeGap.isUnknown is true, DO NOT guess — warmly say you will check with the owner and get back to them. If the sender is only chatting or asking a simple question, NEVER sound pushy or try to sell them anything. Ask at most 1-2 natural questions when scoping an active lead.",
   ].join("\n");
 
   const user = [
@@ -918,6 +1015,7 @@ function formatMissingIntakePrompt(
 export interface ProReplyFacts {
   profile: ProProfileRow;
   service: ProServiceRow | null;
+  services?: ProServiceRow[];
   rateDecision: ProRateDecision;
   intake: ProIntakeEvaluation;
   slots: Record<string, unknown>;
@@ -926,6 +1024,12 @@ export interface ProReplyFacts {
   clientText: string;
   isFanMessage: boolean;
   askedLocation: boolean;
+  posture?: ProConversationPosture;
+  capabilityFit?: CapabilityFitStatus;
+  knowledgeGap?: DetectedKnowledgeGap;
+  lowerTierAlternative?: ProServiceRow | null;
+  openSlots?: OpenCalendarSlot[];
+  verifiedBookingOrPortfolioUrl?: string | null;
   knowledgeBlock?: string;
   conversationHistory?: string;
   allowedServiceMillimes?: number[];
@@ -940,6 +1044,16 @@ export interface ProReplyFacts {
  */
 export function buildProTemplateReply(facts: ProReplyFacts): string {
   const { profile, service, rateDecision, intake, slots, language, script, isFanMessage } = facts;
+  const strictKnowledge = facts.controls?.strictKnowledgeOnly ?? true;
+
+  // 0a. Strict Knowledge-Only honest deferral when the sender asked an unverified question
+  if (strictKnowledge && facts.knowledgeGap?.isUnknown) {
+    return buildHonestUnknownReply({
+      ownerLabel: profile.display_name,
+      language,
+      script,
+    });
+  }
 
   if (isFanMessage) {
     if (language === "derja" && script === "arabic") {
@@ -957,6 +1071,43 @@ export function buildProTemplateReply(facts: ProReplyFacts): string {
     return `3aychek barcha ya ghali(a)! Farra7tni b messagek — merci 3al da3m mte3ek!`;
   }
 
+  // 0b. Non-salesy postures: casual chat, pure info question, or capability check (never push intake form!)
+  if (facts.posture && facts.posture !== "active_lead") {
+    if (facts.posture === "info_only" && service && PRICE_QUESTION_PATTERN.test(facts.clientText)
+        && rateDecision.quotedMillimes !== null) {
+      const price = formatMillimesForChat(rateDecision.quotedMillimes);
+      return language === "fr" ? `Le tarif est de ${price}.` :
+        language === "en" ? `It’s ${price}.` :
+        script === "arabic" || language === "ar" ? `السعر ${price}.` : `B ${price}.`;
+    }
+    if (facts.posture === "info_only" && profile.profession_preset === "doctor" && !facts.askedLocation) {
+      if (PRICE_QUESTION_PATTERN.test(facts.clientText) && !service) {
+        return language === "fr" ? "Pour quelle consultation ?" :
+          language === "en" ? "Which type of consultation do you mean?" :
+          script === "arabic" || language === "ar" ? "على أنهي نوع عيادة تسأل؟" : "Ané consultation ta9sed ?";
+      }
+      if (isClinicInformationQuestion(facts.clientText)) {
+        return language === "fr" ? "Je dois vérifier ce point avec le cabinet." :
+          language === "en" ? "I need to check that with the clinic." :
+          script === "arabic" || language === "ar" ? "يلزمني نتثبّت مع العيادة." : "Lazem netthabet m3a el cabinet.";
+      }
+    }
+    return buildNonSalesyProReply({
+      posture: facts.posture,
+      capabilityFit: facts.capabilityFit ?? "not_applicable",
+      profile,
+      services: facts.services ?? (service ? [service] : []),
+      askedLocation: facts.askedLocation,
+      language,
+      script,
+    });
+  }
+
+  const progressiveMissing = selectProgressiveIntakeFields(
+    profile.profession_preset,
+    intake.missingFields,
+  );
+
   const quotedFormatted =
     rateDecision.quotedMillimes !== null ? formatMillimesForChat(rateDecision.quotedMillimes) : null;
   const listFormatted =
@@ -971,23 +1122,38 @@ export function buildProTemplateReply(facts: ProReplyFacts): string {
   // 1. Rate-floor protection branch (client asked for below-floor budget or gifted collab)
   if (rateDecision.action === "clamp_to_floor" && quotedFormatted) {
     const svcTitle = service?.title ?? profile.display_name;
+    const alt = facts.lowerTierAlternative;
+    const altFormatted =
+      alt && typeof alt.price_millimes === "number" ? formatMillimesForChat(alt.price_millimes) : null;
+    const altSuggestion =
+      alt && altFormatted
+        ? language === "fr"
+          ? ` Si vous cherchez une option plus légère, nous avons aussi ${alt.title} à ${altFormatted}.`
+          : language === "en"
+            ? ` If you're looking for a lighter option, we also offer ${alt.title} at ${altFormatted}.`
+            : language === "ar"
+              ? ` إذا كنت تبحث عن خيار أنسب للميزانية، لدينا أيضاً ${alt.title} بسعر ${altFormatted}.`
+              : language === "derja" && script === "arabic"
+                ? ` كان تحب خيار أخف، عنا زادة ${alt.title} بـ ${altFormatted}.`
+                : ` Ken t7eb option a5af, 3andna zeda ${alt.title} b ${altFormatted}.`
+        : "";
     const followUp = intake.complete
       ? service?.prep_or_details_template ?? ""
-      : formatMissingIntakePrompt(intake.missingFields, language, script, profile.profession_preset);
+      : formatMissingIntakePrompt(progressiveMissing, language, script, profile.profession_preset);
 
     if (language === "derja" && script === "arabic") {
-      return `مرحبا بيك! بالنسبة لـ ${svcTitle}${listFormatted && listFormatted !== quotedFormatted ? ` السعر العادي ${listFormatted} و` : " "}أقل سوم نجمو نخدمو بيه هو ${quotedFormatted} (ما نجموش نعملو أقل ولا مجاني). ${followUp}`.trim();
+      return `مرحبا بيك! بالنسبة لـ ${svcTitle}${listFormatted && listFormatted !== quotedFormatted ? ` السعر العادي ${listFormatted} و` : " "}أقل سوم نجمو نخدمو بيه هو ${quotedFormatted} (ما نجموش نعملو أقل ولا مجاني).${altSuggestion} ${followUp}`.trim();
     }
     if (language === "fr") {
-      return `Bonjour ! Pour ${svcTitle},${listFormatted && listFormatted !== quotedFormatted ? ` le tarif standard est de ${listFormatted} et` : ""} notre tarif minimum plancher est de ${quotedFormatted} (nous ne pouvons pas descendre en dessous ni accepter du non-rémunéré). ${followUp}`.trim();
+      return `Bonjour ! Pour ${svcTitle},${listFormatted && listFormatted !== quotedFormatted ? ` le tarif standard est de ${listFormatted} et` : ""} notre tarif minimum plancher est de ${quotedFormatted} (nous ne pouvons pas descendre en dessous ni accepter du non-rémunéré).${altSuggestion} ${followUp}`.trim();
     }
     if (language === "ar") {
-      return `مرحباً! بخصوص ${svcTitle}، الحد الأدنى للسعر هو ${quotedFormatted} ولا يمكن النزول تحته. ${followUp}`.trim();
+      return `مرحباً! بخصوص ${svcTitle}، الحد الأدنى للسعر هو ${quotedFormatted} ولا يمكن النزول تحته.${altSuggestion} ${followUp}`.trim();
     }
     if (language === "en") {
-      return `Hello! For ${svcTitle}, our minimum floor rate is ${quotedFormatted} and we cannot go lower or accept unpaid deals. ${followUp}`.trim();
+      return `Hello! For ${svcTitle}, our minimum floor rate is ${quotedFormatted} and we cannot go lower or accept unpaid deals.${altSuggestion} ${followUp}`.trim();
     }
-    return `Ahla bik! Bel nesba l ${svcTitle},${listFormatted && listFormatted !== quotedFormatted ? ` el tarif el 3adi ${listFormatted} w` : ""} akher soum minimum howa ${quotedFormatted} (ma najamouch na9sou akther walla nkhdmou gifted). ${followUp}`.trim();
+    return `Ahla bik! Bel nesba l ${svcTitle},${listFormatted && listFormatted !== quotedFormatted ? ` el tarif el 3adi ${listFormatted} w` : ""} akher soum minimum howa ${quotedFormatted} (ma najamouch na9sou akther walla nkhdmou gifted).${altSuggestion} ${followUp}`.trim();
   }
 
   // 2. Intake complete -> Deliver structured service package details & prep template
@@ -999,23 +1165,26 @@ export function buildProTemplateReply(facts: ProReplyFacts): string {
     const addressPart = profile.clinic_or_studio_address
       ? ` 📍 ${profile.clinic_or_studio_address}.`
       : "";
+    const bookingPart = facts.verifiedBookingOrPortfolioUrl
+      ? ` 🔗 ${facts.verifiedBookingOrPortfolioUrl}`
+      : "";
 
     if (language === "derja" && script === "arabic") {
-      return `مريقل، سجلت المعطيات متاعك (${notedSummary}). هذي تفاصيل ${service.title}${quotedFormatted ? ` بـ ${quotedFormatted}` : ""} ${deliverablesLine}: ${detailsLine}${addressPart} تو يأكدلك ${profile.display_name} الموعد النهائي!`;
+      return `مريقل، سجلت المعطيات متاعك (${notedSummary}). هذي تفاصيل ${service.title}${quotedFormatted ? ` بـ ${quotedFormatted}` : ""} ${deliverablesLine}: ${detailsLine}${addressPart}${bookingPart} تو يأكدلك ${profile.display_name} الموعد النهائي!`;
     }
     if (language === "fr") {
-      return `C'est bien noté (${notedSummary}). Voici les détails pour ${service.title}${quotedFormatted ? ` (${quotedFormatted})` : ""} ${deliverablesLine} : ${detailsLine}${addressPart} ${profile.display_name} vous confirmera la validation finale rapidement.`;
+      return `C'est bien noté (${notedSummary}). Voici les détails pour ${service.title}${quotedFormatted ? ` (${quotedFormatted})` : ""} ${deliverablesLine} : ${detailsLine}${addressPart}${bookingPart} ${profile.display_name} vous confirmera la validation finale rapidement.`;
     }
     if (language === "ar") {
-      return `تم تسجيل بياناتك (${notedSummary}). إليك تفاصيل ${service.title}${quotedFormatted ? ` (${quotedFormatted})` : ""} ${deliverablesLine}: ${detailsLine}${addressPart}`;
+      return `تم تسجيل بياناتك (${notedSummary}). إليك تفاصيل ${service.title}${quotedFormatted ? ` (${quotedFormatted})` : ""} ${deliverablesLine}: ${detailsLine}${addressPart}${bookingPart}`;
     }
     if (language === "en") {
-      return `All noted (${notedSummary}). Here are the package details for ${service.title}${quotedFormatted ? ` (${quotedFormatted})` : ""} ${deliverablesLine}: ${detailsLine}${addressPart}`;
+      return `All noted (${notedSummary}). Here are the package details for ${service.title}${quotedFormatted ? ` (${quotedFormatted})` : ""} ${deliverablesLine}: ${detailsLine}${addressPart}${bookingPart}`;
     }
-    return `Mrigel, sajalt les détails mte3ek (${notedSummary}). Hedhi el offre ${service.title}${quotedFormatted ? ` b ${quotedFormatted}` : ""} ${deliverablesLine}: ${detailsLine}${addressPart} Taw ${profile.display_name} yakkedlek!`;
+    return `Mrigel, sajalt les détails mte3ek (${notedSummary}). Hedhi el offre ${service.title}${quotedFormatted ? ` b ${quotedFormatted}` : ""} ${deliverablesLine}: ${detailsLine}${addressPart}${bookingPart} Taw ${profile.display_name} yakkedlek!`;
   }
 
-  // 3. Service matched or general inquiry -> Quote rate & ask missing intake questions
+  // 3. Service matched or general inquiry -> Quote rate & ask 1-2 progressive intake questions
   const headParts: string[] = [];
   if (service) {
     if (language === "derja" && script === "arabic") {
@@ -1071,28 +1240,80 @@ export function buildProTemplateReply(facts: ProReplyFacts): string {
     headParts.push(`📍 ${profile.clinic_or_studio_address}.`);
   }
 
-  headParts.push(
-    formatMissingIntakePrompt(intake.missingFields, language, script, profile.profession_preset),
-  );
+  if (facts.openSlots && facts.openSlots.length > 0) {
+    const slotList = facts.openSlots.map((s) => s.buttonTitle).join(" · ");
+    if (language === "fr") headParts.push(`Créneaux libres : ${slotList}.`);
+    else if (language === "en") headParts.push(`Next open slots: ${slotList}.`);
+    else if (language === "ar" || (language === "derja" && script === "arabic")) {
+      headParts.push(`الأوقات المتاحة: ${slotList}.`);
+    } else headParts.push(`Les créneaux dispo: ${slotList}.`);
+  }
+
+  if (progressiveMissing.length > 0) {
+    headParts.push(
+      formatMissingIntakePrompt(progressiveMissing, language, script, profile.profession_preset),
+    );
+  }
   return headParts.join(" ");
 }
 
 /**
  * Validates a model-generated Pro reply against length, medical safety,
+ * non-salesy posture guardrail, strict knowledge-only guardrail,
  * rate-floor firewall, and required quoted rate rules.
  */
 export function validateProCandidateReply(
   rawCandidate: string,
   facts: ProReplyFacts,
 ): string | null {
-  const trimmed = rawCandidate.trim();
+  let trimmed = rawCandidate.trim();
   const maxChars = maxReplyCharsForLength(facts.controls?.replyLength ?? "medium", "pro");
   if (!trimmed || trimmed.length > maxChars) return null;
 
-  const allowedMillimes = collectAllowedProMillimes(
-    facts.rateDecision,
-    facts.allowedServiceMillimes,
-  );
+  const posture: ProConversationPosture = facts.posture ?? (facts.isFanMessage ? "casual_connect" : "active_lead");
+  const askedPrice = PRICE_QUESTION_PATTERN.test(facts.clientText);
+  const strictKnowledge = facts.controls?.strictKnowledgeOnly ?? true;
+
+  // A complete answer can be followed by a separate, unsolicited price
+  // and booking pitch. Keep the answer and validate it from scratch below.
+  if (posture === "info_only" && !askedPrice && !facts.knowledgeGap?.isUnknown) {
+    const parts = trimmed.split(/(?<=[.!?؟])\s+/u);
+    const tail = parts.at(-1) ?? "";
+    if (parts.length > 1 && extractAmountsMillimes(tail).length &&
+        /(?:t7eb (?:ta7jez|na7jez|n9ayed)|would you like to book|souhaitez-vous (?:r[eé]server|prendre)|تحب نحجز)/iu.test(tail)) {
+      trimmed = parts.slice(0, -1).join(" ");
+    }
+  }
+
+  // Enforce non-salesy guardrail on casual chat / pure info questions
+  if (!passesNonSalesyGuardrail(trimmed, posture, askedPrice)) {
+    return null;
+  }
+
+  // Enforce strict knowledge-only guardrail (never allow hallucinated facts on unknown gaps)
+  if (
+    facts.knowledgeGap?.isUnknown &&
+    !passesKnowledgeGroundGuardrail(trimmed, facts.knowledgeGap, strictKnowledge)
+  ) {
+    return null;
+  }
+
+  const suppressPrices =
+    posture === "casual_connect" ||
+    (posture === "info_only" && !askedPrice) ||
+    (posture === "capability_check" && facts.capabilityFit === "outside_scope" && !askedPrice);
+
+  const extraMillimes = [
+    ...(facts.allowedServiceMillimes ?? []),
+    ...(typeof facts.lowerTierAlternative?.price_millimes === "number"
+      ? [facts.lowerTierAlternative.price_millimes]
+      : []),
+  ];
+
+  const allowedMillimes = suppressPrices
+    ? []
+    : collectAllowedProMillimes(facts.rateDecision, extraMillimes);
+
   const candidate = normalizeProReplyAmounts(trimmed, allowedMillimes);
 
   if (
@@ -1106,18 +1327,20 @@ export function validateProCandidateReply(
     !passesProRateFirewall(
       candidate,
       allowedMillimes,
-      facts.rateDecision.floorMillimes,
+      suppressPrices ? null : facts.rateDecision.floorMillimes,
     )
   ) {
     return null;
   }
 
   const mustStatePrice =
+    (posture === "active_lead" || (posture === "info_only" && askedPrice)) &&
     !facts.isFanMessage &&
+    !facts.knowledgeGap?.isUnknown &&
     facts.rateDecision.quotedMillimes !== null &&
     (facts.rateDecision.action === "clamp_to_floor" ||
       facts.requireQuotedPrice === true ||
-      PRICE_QUESTION_PATTERN.test(facts.clientText));
+      askedPrice);
 
   if (mustStatePrice && facts.rateDecision.quotedMillimes !== null) {
     const mentioned = extractAmountsMillimes(candidate);
@@ -1131,27 +1354,42 @@ export function validateProCandidateReply(
 
 /**
  * Generates a style-cloned reply (`tier: "style_writer"`) and validates it
- * against the Pro Rate Firewall and Medical Safety Firewall, falling back to
- * `buildProTemplateReply` on any violation or provider error.
+ * against the Pro Rate Firewall, Non-Salesy Posture Guardrail, Strict Knowledge Guardrail,
+ * and Medical Safety Firewall, falling back to `buildProTemplateReply` on any violation.
  */
 export async function phraseProReply(
   facts: ProReplyFacts,
   conversationId?: string,
 ): Promise<{ text: string; source: "style_writer" | "template" }> {
   const fallback = buildProTemplateReply(facts);
-  const allowedMillimes = collectAllowedProMillimes(
-    facts.rateDecision,
-    facts.allowedServiceMillimes,
-  );
+  const posture: ProConversationPosture = facts.posture ?? (facts.isFanMessage ? "casual_connect" : "active_lead");
+  const askedPrice = PRICE_QUESTION_PATTERN.test(facts.clientText);
+  const suppressPrices =
+    posture === "casual_connect" ||
+    (posture === "info_only" && !askedPrice) ||
+    (posture === "capability_check" && facts.capabilityFit === "outside_scope" && !askedPrice);
+
+  const extraMillimes = [
+    ...(facts.allowedServiceMillimes ?? []),
+    ...(typeof facts.lowerTierAlternative?.price_millimes === "number"
+      ? [facts.lowerTierAlternative.price_millimes]
+      : []),
+  ];
+  const allowedMillimes = suppressPrices
+    ? []
+    : collectAllowedProMillimes(facts.rateDecision, extraMillimes);
+
   const system = buildProStyleSystemPrompt({
     profile: facts.profile,
     language: facts.language,
     script: facts.script,
     allowedMillimes,
-    activeService: facts.service,
+    activeService: posture === "active_lead" ? facts.service : null,
     knowledgeBlock: facts.knowledgeBlock,
     conversationHistory: facts.conversationHistory,
     controls: facts.controls,
+    posture,
+    capabilityFit: facts.capabilityFit,
   });
 
   const quotedFormatted =
@@ -1159,21 +1397,43 @@ export async function phraseProReply(
       ? formatMillimesForChat(facts.rateDecision.quotedMillimes)
       : null;
 
+  const progressiveMissing = selectProgressiveIntakeFields(
+    facts.profile.profession_preset,
+    facts.intake.missingFields,
+  );
+
   const knownLines: string[] = [];
-  if (facts.service) knownLines.push(`Matched service: ${facts.service.title}`);
-  if (quotedFormatted) knownLines.push(`Exact rate to state if quoting price: ${quotedFormatted}`);
+  if (facts.service && posture === "active_lead") knownLines.push(`Matched service: ${facts.service.title}`);
+  if (quotedFormatted && !suppressPrices) knownLines.push(`Exact rate to state if quoting price: ${quotedFormatted}`);
+  if (facts.lowerTierAlternative && typeof facts.lowerTierAlternative.price_millimes === "number") {
+    knownLines.push(
+      `Verified lower-tier option (if helpful): ${facts.lowerTierAlternative.title} (${formatMillimesForChat(facts.lowerTierAlternative.price_millimes)})`,
+    );
+  }
+  if (facts.verifiedBookingOrPortfolioUrl) {
+    knownLines.push(`Verified booking/portfolio link: ${facts.verifiedBookingOrPortfolioUrl}`);
+  }
   if (typeof facts.slots.clientName === "string") knownLines.push(`Client name (already known): ${facts.slots.clientName}`);
   if (typeof facts.slots.clientPhone === "string") knownLines.push(`Client phone (already known): ${facts.slots.clientPhone}`);
   if (typeof facts.slots.requestedDate === "string") knownLines.push(`Requested date (already known): ${facts.slots.requestedDate}`);
   if (typeof facts.slots.locationOrVenue === "string") knownLines.push(`Location/venue (already known): ${facts.slots.locationOrVenue}`);
 
-  const directive = facts.isFanMessage
-    ? "This is a warm fan/supporter DM. Reply warmly and naturally in your signature tone with zero prices."
-    : facts.rateDecision.action === "clamp_to_floor" && quotedFormatted
-      ? `The client asked for a rate below your minimum floor (or free/gifted). Politely decline going lower, state your exact minimum rate ${quotedFormatted}, and ask naturally for any missing details: ${facts.intake.missingFields.join(", ") || "none"}.`
-      : facts.intake.complete && facts.service
-        ? `All intake details are collected! Confirm the noted details naturally, share the service package info (${facts.service.prep_or_details_template}), and state the exact rate ${quotedFormatted ?? ""}.`
-        : `Answer what the client just asked first using the workspace knowledge, acknowledge any new details they shared, mention the service rate ${quotedFormatted ?? "(only if relevant)"} when quoting, and gently ask for missing details if appropriate: ${facts.intake.missingFields.join(", ") || "none"}.`;
+  const directive =
+    facts.knowledgeGap?.isUnknown && (facts.controls?.strictKnowledgeOnly ?? true)
+      ? `UNVERIFIED FACT DETECTED ("${facts.knowledgeGap.canonicalQuestion}"): Do NOT invent or guess the answer. Warmly tell the sender you don't want to give wrong info and will check with ${facts.profile.display_name} and follow up.`
+      : posture === "casual_connect" || facts.isFanMessage
+        ? "This is a warm casual chat / connection / fan DM. Reply naturally like a real human in your signature tone — ZERO sales pitch, ZERO prices, ZERO intake/phone requests."
+        : posture === "info_only"
+          ? "The sender only asked an informational question. Answer their exact question cleanly using ONLY verified workspace knowledge. Do NOT pitch services, do NOT quote unrequested prices, and do NOT ask for phone/booking info."
+          : posture === "capability_check"
+            ? facts.capabilityFit === "outside_scope"
+              ? "The sender asked for something outside your listed services. Politely clarify what you actually do without making up services or being pushy."
+              : "The sender is exploring what you can help with. Briefly mention the relevant things you actually offer and ask ONE warm question to understand their goal before pitching rates or forms."
+            : facts.rateDecision.action === "clamp_to_floor" && quotedFormatted
+              ? `The client asked for a rate below your minimum floor (or free/gifted). Politely decline going lower, state your exact minimum rate ${quotedFormatted}${facts.lowerTierAlternative && typeof facts.lowerTierAlternative.price_millimes === "number" ? `, optionally mention your lighter verified package ${facts.lowerTierAlternative.title} (${formatMillimesForChat(facts.lowerTierAlternative.price_millimes)})` : ""}, and ask naturally for at most 1-2 missing details: ${progressiveMissing.join(", ") || "none"}.`
+              : facts.intake.complete && facts.service
+                ? `All intake details are collected! Confirm the noted details naturally, share the service package info (${facts.service.prep_or_details_template}), and state the exact rate ${quotedFormatted ?? ""}.`
+                : `Answer what the client just asked first using the workspace knowledge, acknowledge any new details they shared, mention the service rate ${quotedFormatted ?? "(only if relevant)"} when quoting, and gently ask for at most 1-2 missing details: ${progressiveMissing.join(", ") || "none"}.`;
 
   try {
     const raw = await sparkText({
@@ -1340,6 +1600,8 @@ async function upsertProServiceInquiry(
     slots: Record<string, unknown>;
     rateDecision: ProRateDecision;
     status: ServiceInquiryStatus;
+    leadScore?: number;
+    leadStage?: ProLeadStage;
   },
 ): Promise<string | null> {
   const realServiceId =
@@ -1366,6 +1628,8 @@ async function upsertProServiceInquiry(
       serviceTitle: input.service?.title ?? null,
       deliverablesRequested: input.slots.deliverablesRequested ?? null,
       rateAction: input.rateDecision.action,
+      leadScore: input.leadScore ?? null,
+      leadStage: input.leadStage ?? null,
     },
     status: input.status,
     ai_summary: [
@@ -1587,7 +1851,7 @@ export async function runProTurn(
       const alertAction =
         "Patient was instructed to call SAMU 190 / go to the nearest ER and AI was paused. Review immediately.";
       await Promise.all([
-        channelAdapter.sendText(conversationId, emergencyReply),
+        channelAdapter.sendText(conversationId, emergencyReply, "handover"),
         supabase
           .from("conversations")
           .update({ slots, ai_paused: true, updated_at: burstCursor })
@@ -1654,7 +1918,7 @@ export async function runProTurn(
               : `Weslet rissaltek — b3atht notification l ${profile.display_name} bch yjewbek directement fisa3.`;
 
     await Promise.all([
-      channelAdapter.sendText(conversationId, handoverReply),
+        channelAdapter.sendText(conversationId, handoverReply, "handover"),
       supabase
         .from("conversations")
         .update({ slots, ai_paused: true, updated_at: burstCursor })
@@ -1680,6 +1944,45 @@ export async function runProTurn(
   }
 
   // ---------------------------------------------------------------------------
+  if (proCategory === "real_estate" || profile.profession_preset === "real_estate") {
+    const rows = await propertiesFor(supabase, merchantId);
+    const prior = leadSchema.safeParse(priorSlots.property);
+    const live = rows.filter(p => p.status === "available").slice(0, 21);
+    // Reuse the validated multimedia extractor. Never expose checkout URLs to the model.
+    const hints = await understandProTurn({
+      text: combinedText, images: imageDataUrls, conversationId, profile, priorSlots,
+      services: live.map(p => ({
+        id:p.reference, merchant_id:merchantId, active:true,
+        title:p.reference+" "+p.area+" S+"+p.rooms+" "+p.sqm+" m² "+p.details,
+        category:p.offer, price_millimes:p.price_millimes, floor_millimes:p.price_millimes,
+        pricing_mode:"fixed", price_display:"", description:"", deliverables:[], duration_label:"30 min",
+        intake_questions:[], prep_or_details_template:"", booking_url:null,
+      })),
+    });
+    const {data: current} = await supabase.from("conversations").select("channel,ai_paused,updated_at")
+      .eq("merchant_id",merchantId).eq("id",conversationId).single();
+    if (!current || current.ai_paused || current.updated_at !== conversation.updated_at) return;
+    const result = propertyTurn({
+      rows, prior: prior.success ? prior.data : undefined, text:combinedText,
+      language:nextScript === "arabic" ? "ar" : nextLang,
+      suggested:hints.matchedServiceIndex === null ? undefined : live[hints.matchedServiceIndex]?.reference,
+      nameHint:hints.clientName, hosts:current.channel === "simulator" ? [] : checkoutHosts(),
+    });
+    const lead = result.lead;
+    const {data: saved, error} = await supabase.from("conversations").update({
+      slots:{...slots,property:lead,clientName:lead.name ?? null,clientPhone:lead.phone ?? null,
+        matchedServiceTitle:lead.ref ?? null, requestedDate:lead.start ?? null},
+      updated_at:burstCursor,
+      ai_paused:lead.stage === "pending",
+    }).eq("merchant_id",merchantId).eq("id",conversationId).eq("ai_paused",false)
+      .eq("updated_at",conversation.updated_at).select("id").maybeSingle();
+    if (error) throw new Error("Could not save property inquiry");
+    if (!saved) return;
+    await channelAdapter.sendText(conversationId, result.reply, lead.stage === "pending" ? "handover" : "automation");
+    await logEvent(conversationId,"pro.property.handled",{stage:lead.stage,reference:lead.ref});
+    return;
+  }
+
   // 2. Load Full Workspace Knowledge + Conversation History + Input-Driven Call
   //    (1 single Gemini call for extraction + human reply; embeddings skipped
   //     unless the workspace has >15 services and deterministic match missed!)
@@ -1698,7 +2001,7 @@ export async function runProTurn(
     listUpcomingBusyEvents(supabase, merchantId, 30).catch(() => []),
   ]);
 
-  // Deterministic pre-model calendar conflict check when client mentions a date/time
+  // Deterministic pre-model calendar conflict & availability slot check
   const preRequestedDate =
     extractRequestedDate(combinedText) ??
     (typeof slots.requestedDate === "string" ? slots.requestedDate : null);
@@ -1709,10 +2012,19 @@ export async function runProTurn(
   const preConflicts = preParsedSlot
     ? findCalendarConflicts(preParsedSlot.startAt, preParsedSlot.endAt, upcomingEvents)
     : [];
+  const preAskedAvailability = asksForAvailabilitySlots(combinedText);
+  const preOpenSlots: OpenCalendarSlot[] =
+    preConflicts.length > 0 || preAskedAvailability
+      ? findNextAvailableSlots(upcomingEvents, { durationMinutes: preDurationMins, count: 3 })
+      : [];
+  const preOpenSlotsText =
+    preOpenSlots.length > 0 ? ` Next verified open slots: ${preOpenSlots.map((s) => s.label).join(" | ")}.` : "";
   const preCalendarHint =
     preConflicts.length > 0 && preParsedSlot
-      ? `CONFLICT: The requested slot (${preParsedSlot.label}) overlaps with an existing busy calendar slot ("${preConflicts[0]!.title}"). Politely inform the client that this time is already booked and propose picking another open day/time.`
-      : null;
+      ? `CONFLICT: The requested slot (${preParsedSlot.label}) overlaps with an existing busy calendar slot ("${preConflicts[0]!.title}"). Politely inform the client that this time is already booked and propose one of these open slots:${preOpenSlotsText}`
+      : preAskedAvailability && preOpenSlots.length > 0
+        ? `OPEN SLOTS (verified from calendar): Suggest these available windows naturally:${preOpenSlotsText}`
+        : null;
 
   // Only call embeddings for huge service catalogs (>15) where deterministic match missed.
   const semanticHit =
@@ -1724,22 +2036,50 @@ export async function runProTurn(
     parseProBudgetMillimes(combinedText) ??
     (typeof slots.proposedBudgetMillimes === "number" ? slots.proposedBudgetMillimes : null);
   const preAsksDiscount = DISCOUNT_OR_GIFTED_PATTERN.test(combinedText);
+  const prePosture = resolveProConversationPosture(
+    {
+      text: combinedText,
+      intent: "other",
+      matchedService: preActiveService ?? semanticHit?.service ?? null,
+      priorServiceId: priorService?.id ?? null,
+      proposedBudgetMillimes: preProposedBudget,
+      asksDiscountOrGifted: preAsksDiscount,
+      hasExistingInquiry: Boolean(slots.inquiryId || priorService),
+      preset: profile.profession_preset,
+      salesStyle: aiControls.proSalesStyle,
+    },
+    services,
+    profile,
+  );
   const preRateDecision = resolveProServiceOfferMillimes({
     service: preActiveService ?? semanticHit?.service ?? null,
     minDealBudgetMillimes: profile.min_deal_budget_millimes,
     proposedBudgetMillimes: preProposedBudget,
     asksDiscountOrGifted: preAsksDiscount,
   });
-  const preAllowedMillimes = collectAllowedProMillimes(
-    preRateDecision,
-    proKnowledge.allowedCatalogServiceMillimes,
-  );
+  const preLowerTier =
+    preRateDecision.action === "clamp_to_floor"
+      ? findLowerTierAlternativeService({
+          services,
+          currentServiceId: (preActiveService ?? semanticHit?.service)?.id ?? null,
+          proposedBudgetMillimes: preProposedBudget,
+          currentFloorMillimes: preRateDecision.floorMillimes,
+        })
+      : null;
+  const preAllowedMillimes = prePosture.allowPricing
+    ? collectAllowedProMillimes(preRateDecision, [
+        ...proKnowledge.allowedCatalogServiceMillimes,
+        ...(typeof preLowerTier?.price_millimes === "number" ? [preLowerTier.price_millimes] : []),
+      ])
+    : [];
   const preRateHint =
-    preRateDecision.action === "clamp_to_floor" && preRateDecision.quotedMillimes !== null
-      ? `Client proposed below floor or asked for a discount/gifted deal. Politely decline going lower and state the exact minimum rate ${formatMillimesForChat(preRateDecision.quotedMillimes)}.`
-      : preRateDecision.quotedMillimes !== null && preActiveService
-        ? `Active service "${preActiveService.title}" rate is ${formatMillimesForChat(preRateDecision.quotedMillimes)}.`
-        : null;
+    !prePosture.allowPricing
+      ? null
+      : preRateDecision.action === "clamp_to_floor" && preRateDecision.quotedMillimes !== null
+        ? `Client proposed below floor or asked for a discount/gifted deal. Politely decline going lower and state the exact minimum rate ${formatMillimesForChat(preRateDecision.quotedMillimes)}.${preLowerTier && typeof preLowerTier.price_millimes === "number" ? ` You may also offer our lighter verified package "${preLowerTier.title}" at ${formatMillimesForChat(preLowerTier.price_millimes)}.` : ""}`
+        : preRateDecision.quotedMillimes !== null && preActiveService
+          ? `Active service "${preActiveService.title}" rate is ${formatMillimesForChat(preRateDecision.quotedMillimes)}.`
+          : null;
 
   const unified = await understandAndReplyProTurn({
     text: combinedText,
@@ -1754,8 +2094,10 @@ export async function runProTurn(
     allowedMillimes: preAllowedMillimes,
     preRateHint,
     calendarHint: preCalendarHint,
-    activeService: preActiveService ?? semanticHit?.service ?? null,
+    activeService: prePosture.posture === "active_lead" || prePosture.allowPricing ? (preActiveService ?? semanticHit?.service ?? null) : null,
     controls: aiControls,
+    posture: prePosture.posture,
+    capabilityFit: prePosture.capabilityFit,
     conversationId,
   });
   const understood = unified.understanding;
@@ -1766,6 +2108,9 @@ export async function runProTurn(
     semanticSource: semanticHit?.source ?? (preDetService ? "deterministic" : null),
     matchedOpportunityId: opportunityHit?.opportunityId ?? null,
     proposedBudgetMillimes: understood.proposedBudgetMillimes,
+    wantsToBookOrBuy: understood.wantsToBookOrBuy,
+    requestedCapabilityOutsideServices: understood.requestedCapabilityOutsideServices,
+    knowledgeGap: understood.knowledgeGap,
     flags: understood.flags,
     unifiedReplyProduced: Boolean(unified.replyText),
   });
@@ -1775,7 +2120,7 @@ export async function runProTurn(
     const emergencyReply = buildMedicalEmergencyReply(nextLang, nextScript, profile.display_name);
     slots.medicalEmergencyEscalated = true;
     await Promise.all([
-      channelAdapter.sendText(conversationId, emergencyReply),
+        channelAdapter.sendText(conversationId, emergencyReply, "handover"),
       supabase
         .from("conversations")
         .update({ slots, ai_paused: true, updated_at: burstCursor })
@@ -1816,7 +2161,7 @@ export async function runProTurn(
               : `Weslet رسالتك — b3atht notification l ${profile.display_name} bch yjewbek directement fisa3.`;
 
     await Promise.all([
-      channelAdapter.sendText(conversationId, handoverReply),
+        channelAdapter.sendText(conversationId, handoverReply, "handover"),
       supabase
         .from("conversations")
         .update({ slots, ai_paused: true, updated_at: burstCursor })
@@ -1843,7 +2188,7 @@ export async function runProTurn(
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Resolve Matched Service & Merge Intake Slots
+  // 4. Resolve Matched Service, Capability-First Posture & Merge Intake Slots
   // ---------------------------------------------------------------------------
   let activeService: ProServiceRow | null = null;
   if (priorService) {
@@ -1864,10 +2209,46 @@ export async function runProTurn(
     activeService = semanticHit.service;
   } else if (
     services.length > 0 &&
-    (profile.profession_preset === "doctor" || understood.intent === "rate_negotiation")
+    !understood.requestedCapabilityOutsideServices &&
+    (understood.intent === "rate_negotiation" ||
+      (profile.profession_preset === "doctor" &&
+        (understood.intent === "service_inquiry" || understood.wantsToBookOrBuy)))
   ) {
-    activeService = services[0]!;
+    // Don't guess which of several consultations an unqualified fee question refers to.
+    if (services.length === 1 || profile.profession_preset !== "doctor" || !isClinicInformationQuestion(combinedText)) {
+      activeService = services[0]!;
+    }
   }
+
+  const proposedBudget =
+    understood.proposedBudgetMillimes ??
+    (typeof slots.proposedBudgetMillimes === "number" ? slots.proposedBudgetMillimes : null);
+
+  const postureDecision = resolveProConversationPosture(
+    {
+      text: combinedText,
+      intent: understood.intent,
+      wantsToBookOrBuy: understood.wantsToBookOrBuy,
+      requestedCapabilityOutsideServices: understood.requestedCapabilityOutsideServices,
+      matchedService: activeService,
+      priorServiceId: priorService?.id ?? null,
+      proposedBudgetMillimes: proposedBudget,
+      asksDiscountOrGifted: understood.asksDiscountOrGifted,
+      hasExistingInquiry: Boolean(slots.inquiryId || priorService),
+      preset: profile.profession_preset,
+      salesStyle: aiControls.proSalesStyle,
+    },
+    services,
+    profile,
+  );
+
+  // If the sender is purely chatting or asking something outside scope, do not lock a service slot
+  if (postureDecision.posture !== "active_lead" && !postureDecision.allowPricing && !priorService) {
+    activeService = null;
+  }
+
+  slots.conversationPosture = postureDecision.posture;
+  slots.capabilityFit = postureDecision.capabilityFit;
 
   if (activeService) {
     slots.matchedServiceId = activeService.id;
@@ -1875,9 +2256,11 @@ export async function runProTurn(
   }
   if (understood.clientName) slots.clientName = understood.clientName;
   if (understood.clientPhone) slots.clientPhone = understood.clientPhone;
-  if (understood.requestedDate) slots.requestedDate = understood.requestedDate;
+  if (understood.requestedDate && postureDecision.posture === "active_lead") slots.requestedDate = understood.requestedDate;
   if (understood.locationOrVenue) slots.locationOrVenue = understood.locationOrVenue;
-  if (understood.scopeSummary) slots.scopeSummary = understood.scopeSummary;
+  if (understood.scopeSummary && postureDecision.posture === "active_lead") {
+    slots.scopeSummary = understood.scopeSummary;
+  }
   if (understood.deliverablesRequested) slots.deliverablesRequested = understood.deliverablesRequested;
   if (understood.proposedBudgetMillimes !== null) {
     slots.proposedBudgetMillimes = understood.proposedBudgetMillimes;
@@ -1912,12 +2295,44 @@ export async function runProTurn(
   }
 
   // ---------------------------------------------------------------------------
-  // 6. Rate Negotiation & Floor Firewall + Intake Evaluation
+  // 5b. Strict Knowledge-Only Gap Detection & Recurring Question Owner Alerting
   // ---------------------------------------------------------------------------
-  const proposedBudget =
-    understood.proposedBudgetMillimes ??
-    (typeof slots.proposedBudgetMillimes === "number" ? slots.proposedBudgetMillimes : null);
+  const fullVerifiedKnowledge = [
+    profile.display_name,
+    profile.headline,
+    profile.bio,
+    profile.clinic_or_studio_address,
+    profile.boundaries_note,
+    proKnowledge.promptBlock,
+  ]
+    .filter(Boolean)
+    .join("\n");
 
+  const knowledgeGap: DetectedKnowledgeGap = resolveKnowledgeGap({
+    senderText: combinedText,
+    verifiedKnowledgeBlock: fullVerifiedKnowledge,
+    modelGap: understood.knowledgeGap,
+    strictKnowledgeOnly: aiControls.strictKnowledgeOnly,
+  });
+
+  if (knowledgeGap.isUnknown && knowledgeGap.topicKey && knowledgeGap.canonicalQuestion) {
+    await recordKnowledgeGap(supabase, {
+      merchantId,
+      conversationId,
+      topicKey: knowledgeGap.topicKey,
+      canonicalQuestion: knowledgeGap.canonicalQuestion,
+      senderMessage: combinedText,
+      language: nextLang,
+      script: nextScript,
+      alertThreshold: aiControls.knowledgeAlertThreshold,
+      workspaceMode: "pro",
+      profile,
+    }).catch(() => undefined);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. Rate Negotiation & Floor Firewall + Lower-Tier Rescue + Lead Scoring
+  // ---------------------------------------------------------------------------
   const rateDecision = resolveProServiceOfferMillimes({
     service: activeService,
     minDealBudgetMillimes: profile.min_deal_budget_millimes,
@@ -1925,7 +2340,17 @@ export async function runProTurn(
     asksDiscountOrGifted: understood.asksDiscountOrGifted,
   });
 
-  if (rateDecision.quotedMillimes !== null) {
+  const lowerTierAlternative =
+    rateDecision.action === "clamp_to_floor"
+      ? findLowerTierAlternativeService({
+          services,
+          currentServiceId: activeService?.id ?? null,
+          proposedBudgetMillimes: proposedBudget,
+          currentFloorMillimes: rateDecision.floorMillimes,
+        })
+      : null;
+
+  if (postureDecision.allowPricing && rateDecision.quotedMillimes !== null) {
     slots.agreedRateMillimes = rateDecision.quotedMillimes;
   }
 
@@ -1934,6 +2359,7 @@ export async function runProTurn(
       proposedBudgetMillimes: proposedBudget,
       floorMillimes: rateDecision.floorMillimes,
       quotedMillimes: rateDecision.quotedMillimes,
+      lowerTierAlternative: lowerTierAlternative?.title ?? null,
     });
   }
 
@@ -1948,11 +2374,28 @@ export async function runProTurn(
     activeService === null &&
     proposedBudget === null;
 
+  const leadEval = computeProLeadScore({
+    posture: postureDecision.posture,
+    hasMatchedService: activeService !== null,
+    hasPhone: typeof slots.clientPhone === "string" && Boolean(slots.clientPhone.trim()),
+    hasName: typeof slots.clientName === "string" && Boolean(slots.clientName.trim()),
+    hasDate: typeof slots.requestedDate === "string" && Boolean(slots.requestedDate.trim()),
+    hasLocation: typeof slots.locationOrVenue === "string" && Boolean(slots.locationOrVenue.trim()),
+    hasCalendarBooked: Boolean(slots.calendarEventId),
+    isBrandOpportunity:
+      understood.intent === "brand_opportunity" || understood.flags.isHighValueOpportunity,
+    proposedBudgetMillimes: proposedBudget,
+    minFloorMillimes: rateDecision.floorMillimes ?? profile.min_deal_budget_millimes,
+    intakeComplete: intake.complete,
+  });
+  slots.leadScore = leadEval.score;
+  slots.leadStage = leadEval.stage;
+
   const inquiryStatus: ServiceInquiryStatus = intake.complete
     ? "details_sent"
     : "discussing";
 
-  if (!isFanMessage && (activeService !== null || Object.keys(slots).length > 2)) {
+  if (!isFanMessage && postureDecision.shouldUpsertInquiry) {
     const inquiryId = await upsertProServiceInquiry(supabase, {
       merchantId,
       conversationId,
@@ -1961,6 +2404,8 @@ export async function runProTurn(
       slots,
       rateDecision,
       status: inquiryStatus,
+      leadScore: leadEval.score,
+      leadStage: leadEval.stage,
     });
     if (inquiryId) {
       slots.inquiryId = inquiryId;
@@ -1973,6 +2418,8 @@ export async function runProTurn(
       status: inquiryStatus,
       complete: intake.complete,
       missingFields: intake.missingFields,
+      leadScore: leadEval.score,
+      leadStage: leadEval.stage,
     });
   }
 
@@ -2082,17 +2529,23 @@ export async function runProTurn(
   }
 
   // ---------------------------------------------------------------------------
-  // 6b. Deterministic Calendar Conflict Check & Auto-Booking (Tentative/Confirmed)
+  // 6b. Deterministic Calendar Conflict Check, Open-Slot Finder & Auto-Booking
   // ---------------------------------------------------------------------------
   let postCalendarHint: string | null = preCalendarHint;
+  let suggestedOpenSlots: OpenCalendarSlot[] = preOpenSlots;
   const finalRequestedDate = typeof slots.requestedDate === "string" ? slots.requestedDate : null;
-  if (!isFanMessage && finalRequestedDate) {
+  if (!isFanMessage && postureDecision.posture === "active_lead" && finalRequestedDate) {
     const durationMins = parseDurationMinutes(activeService?.duration_label, 60);
     const parsedSlot = parseRequestedDateToSlot(finalRequestedDate, { durationMinutes: durationMins });
     if (parsedSlot) {
       const conflicts = findCalendarConflicts(parsedSlot.startAt, parsedSlot.endAt, upcomingEvents);
       if (conflicts.length > 0) {
-        postCalendarHint = `CONFLICT: The requested slot (${parsedSlot.label}) overlaps with "${conflicts[0]!.title}". Politely let the client know this slot is already taken and ask for an alternative time.`;
+        suggestedOpenSlots = findNextAvailableSlots(upcomingEvents, { durationMinutes: durationMins, count: 3 });
+        const slotStr =
+          suggestedOpenSlots.length > 0
+            ? ` Suggest one of these verified open slots: ${suggestedOpenSlots.map((s) => s.label).join(" | ")}.`
+            : "";
+        postCalendarHint = `CONFLICT: The requested slot (${parsedSlot.label}) overlaps with "${conflicts[0]!.title}". Politely let the client know this slot is already taken and propose an alternative time.${slotStr}`;
       } else if (
         intake.complete &&
         aiControls.calendarAutoBook !== "manual" &&
@@ -2139,6 +2592,8 @@ export async function runProTurn(
           });
           slots.calendarEventId = bookedEvent.id;
           slots.calendarBookedSlot = parsedSlot.label;
+          slots.leadScore = 96;
+          slots.leadStage = "booked";
 
           // Best-effort push to connected Google Calendar when autoPush is enabled
           let pushedToGoogle = false;
@@ -2166,6 +2621,16 @@ export async function runProTurn(
     }
   }
 
+  // Verified booking / portfolio URL from active service or owner FAQ notes (never invented!)
+  const faqUrlNote = proKnowledge.activeNotes.find(
+    (n) => n.category === "faq" && /https?:\/\/\S+/i.test(n.content),
+  );
+  const verifiedUrlFromNote = faqUrlNote?.content.match(/https?:\/\/[^\s)]+/i)?.[0] ?? null;
+  const verifiedBookingOrPortfolioUrl =
+    (intake.complete || /\b(?:showreel|portfolio|media\s*kit|exemple|lien|link|booking)\b/i.test(combinedText))
+      ? (activeService?.booking_url ?? verifiedUrlFromNote)
+      : null;
+
   // ---------------------------------------------------------------------------
   // 7. Validate Unified Human Reply (1-call fast path) or Repair via phraseProReply
   // ---------------------------------------------------------------------------
@@ -2173,6 +2638,7 @@ export async function runProTurn(
   const replyFacts: ProReplyFacts = {
     profile,
     service: activeService,
+    services,
     rateDecision,
     intake,
     slots,
@@ -2181,15 +2647,22 @@ export async function runProTurn(
     clientText: combinedText,
     isFanMessage,
     askedLocation,
+    posture: postureDecision.posture,
+    capabilityFit: postureDecision.capabilityFit,
+    knowledgeGap,
+    lowerTierAlternative,
+    openSlots: suggestedOpenSlots,
+    verifiedBookingOrPortfolioUrl,
     knowledgeBlock: proKnowledge.promptBlock,
     conversationHistory,
     allowedServiceMillimes: proKnowledge.allowedCatalogServiceMillimes,
     controls: aiControls,
     calendarHint: postCalendarHint,
     requireQuotedPrice:
-      rateDecision.action === "clamp_to_floor" ||
-      understood.intent === "rate_negotiation" ||
-      PRICE_QUESTION_PATTERN.test(combinedText),
+      postureDecision.posture === "active_lead" &&
+      (rateDecision.action === "clamp_to_floor" ||
+        understood.intent === "rate_negotiation" ||
+        PRICE_QUESTION_PATTERN.test(combinedText)),
   };
 
   const newlyDiscoveredConflict = Boolean(postCalendarHint?.startsWith("CONFLICT:") && !preCalendarHint);
@@ -2202,6 +2675,11 @@ export async function runProTurn(
     ? { text: validatedUnified, source: "unified" }
     : await phraseProReply(replyFacts, conversationId);
 
+  const sent = await channelAdapter.sendText(conversationId, reply.text);
+  if (!sent.ok) {
+    await supabase.from("conversations").update({ slots, updated_at: burstCursor }).eq("id", conversationId);
+    return;
+  }
   if (
     activeService &&
     rateDecision.quotedMillimes !== null &&
@@ -2210,7 +2688,29 @@ export async function runProTurn(
     slots.priceQuotedForServiceId = activeService.id;
   }
 
-  await channelAdapter.sendText(conversationId, reply.text);
+  // Send tappable open-slot buttons when a requested time conflicted or client asked availability
+  if (
+    postureDecision.posture === "active_lead" &&
+    !slots.calendarEventId &&
+    suggestedOpenSlots.length > 0 &&
+    (Boolean(postCalendarHint?.startsWith("CONFLICT:")) || preAskedAvailability)
+  ) {
+    const slotPrompt =
+      nextLang === "fr"
+        ? "Choisissez un créneau disponible en un clic :"
+        : nextLang === "en"
+          ? "Pick an available slot in 1 tap:"
+          : nextLang === "ar" || (nextLang === "derja" && nextScript === "arabic")
+            ? "اختار وقت متاح بنقرة وحدة:"
+            : "A5tar créneau dispo fisa3:";
+    await Promise.resolve(
+      channelAdapter.sendButtons(
+        conversationId,
+        slotPrompt,
+        suggestedOpenSlots.slice(0, 3).map((s, idx) => ({ id: `slot-${idx}`, title: s.buttonTitle })),
+      ),
+    ).catch(() => undefined);
+  }
 
   // Send clinic/studio GPS pin link when location was requested or when Doctor/Cameraman package details are delivered
   const pinUrl = buildProLocationPinUrl(profile);
@@ -2218,18 +2718,19 @@ export async function runProTurn(
     Boolean(pinUrl) &&
     !slots.pinSent &&
     (askedLocation ||
-      (intake.complete &&
+      (postureDecision.posture === "active_lead" &&
+        intake.complete &&
         (profile.profession_preset === "doctor" || profile.profession_preset === "cameraman")));
 
   if (shouldSendPin && pinUrl) {
-    slots.pinSent = true;
     const pinCaption =
       nextLang === "fr"
         ? `📍 Localisation ${profile.display_name} : ${profile.clinic_or_studio_address || profile.location_city}`
         : nextLang === "ar" || (nextLang === "derja" && nextScript === "arabic")
           ? `📍 موقع ${profile.display_name}: ${profile.clinic_or_studio_address || profile.location_city}`
           : `📍 Localisation ${profile.display_name}: ${profile.clinic_or_studio_address || profile.location_city}`;
-    await channelAdapter.sendPinLink(conversationId, pinUrl, pinCaption);
+    const pin = await channelAdapter.sendPinLink(conversationId, pinUrl, pinCaption);
+    slots.pinSent = pin.ok;
   }
 
   await supabase
@@ -2240,16 +2741,22 @@ export async function runProTurn(
   await logEvent(conversationId, "pro.reply.sent", {
     reply: reply.text,
     source: reply.source,
+    posture: postureDecision.posture,
+    capabilityFit: postureDecision.capabilityFit,
+    leadScore: slots.leadScore,
+    leadStage: slots.leadStage,
+    knowledgeGapTopic: knowledgeGap.isUnknown ? knowledgeGap.topicKey : null,
     serviceTitle: activeService?.title ?? null,
-    quotedMillimes: rateDecision.quotedMillimes,
+    quotedMillimes: postureDecision.allowPricing ? rateDecision.quotedMillimes : null,
     rateAction: rateDecision.action,
     intakeComplete: intake.complete,
-    pinSent: shouldSendPin,
+    pinSent: slots.pinSent === true,
     controls: {
       replyLength: aiControls.replyLength,
       replyStyle: aiControls.replyStyle,
       emojiLevel: aiControls.emojiLevel,
       languageMode: aiControls.languageMode,
+      strictKnowledgeOnly: aiControls.strictKnowledgeOnly,
       resolvedLanguage: nextLang,
     },
   });

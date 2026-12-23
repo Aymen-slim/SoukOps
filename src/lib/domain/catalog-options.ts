@@ -281,8 +281,8 @@ function mentionsValue(text: string, value: string): boolean {
 }
 
 /**
- * Fills the next missing option from buyer text. A sold-out combination is
- * rolled back so the chat asks again.
+ * Accept a single unambiguous correction before collecting a missing option.
+ * Never infer a replacement from a list of values or the previous selection.
  */
 export function captureOptionAnswer(
   slots: Record<string, unknown>,
@@ -294,10 +294,12 @@ export function captureOptionAnswer(
   const selected = { ...selectedOptionsOf(slots) };
   let filled: string | null = null;
   for (const name of names) {
-    if (selected[name]) continue;
-    const hit = (choices[name] ?? []).find((value) => mentionsValue(text, value));
-    if (!hit) continue;
-    selected[name] = hit;
+    const words = text.replace(/\b[ls]['’](?=\p{L})/giu, "");
+    const hits = (choices[name] ?? []).filter(value => mentionsValue(words, value));
+    if (hits.length !== 1 || hits[0] === selected[name]) continue;
+    if (selected[name] && !/^(?:size|taille|pointure|قياس)$/i.test(name)) continue;
+    if (selected[name] && !/^(?:xx?s|s|m|l|x{1,3}l|\d{2})$/i.test(hits[0])) continue;
+    selected[name] = hits[0];
     filled = name;
     break;
   }
@@ -310,6 +312,7 @@ export function captureOptionAnswer(
       slots.selectedOptions = selected;
       delete slots.variantId;
       delete slots.variantPriceMillimes;
+      delete slots.variantStock;
       slots.optionStockout = true;
       return { filled, stockout: true };
     }
@@ -321,6 +324,8 @@ export function captureOptionAnswer(
     return { filled, stockout: false };
   }
   delete slots.variantId;
+  delete slots.variantPriceMillimes;
+  delete slots.variantStock;
   slots.optionStockout = false;
   return { filled, stockout: false };
 }

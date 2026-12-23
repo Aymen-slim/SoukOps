@@ -94,26 +94,49 @@ const locationInterpretJsonSchema: Record<string, unknown> = {
   },
 };
 
-const LOCATION_SYSTEM = `You translate Tunisian buyer delivery location descriptions (written in Tunisian Derja Arabizi, Arabic script, French, or English) into canonical OpenStreetMap Tunisia search queries.
+const LOCATION_SYSTEM = `You translate Tunisian buyer delivery location descriptions (written in Tunisian Derja Arabizi, Arabic script, French, or English) into crisp, accurate Google Maps Tunisia search queries.
 Return only the JSON schema. Rules:
 - governorate: canonical Tunisian governorate name in French (e.g. "Tunis", "Ariana", "Ben Arous", "Manouba", "Nabeul", "Sousse", "Monastir", "Mahdia", "Sfax", "Bizerte", "Kairouan", "Gabès", "Médenine", "Gafsa", "Tozeur", "Béja", "Jendouba", "Le Kef", "Siliana", "Zaghouan", "Kasserine", "Sidi Bouzid", "Tataouine", "Kébili") inferred from the city, suburb, or neighborhood when known; otherwise null.
 - delegation: specific Tunisian delegation, suburb, or neighborhood in standard French spelling (e.g. "Ennasr", "El Manar", "La Marsa", "L'Aouina", "Les Berges du Lac", "Le Bardo", "Cité El Ghazala", "La Soukra", "El Mourouj", "Ezzahra", "Sahloul", "Khzema", "Sakiet Ezzit") when stated or implied; otherwise null.
-- places: 1 to 3 distinct landmarks, POIs, streets, or neighborhoods mentioned by the buyer.
-  - Convert Arabizi/Derja phonetic words into standard French OpenStreetMap Tunisia naming in osmQueryFr:
-    - "9ahwet / kahwa / coffee shop" -> "Café ..."
+- places: 1 to 3 distinct landmarks, POIs, shops, streets, or intersections mentioned by the buyer.
+  - Convert Arabizi/Derja phonetic words into standard French Google Maps Tunisia naming in osmQueryFr:
+    - "9ahwet / kahwa / coffee shop" -> "Café ..." (or brand name directly like "Cosmitto Coffee")
     - "jema3 / jamaa / جامع" -> "Mosquée ..."
-    - "bosta / بوسطة" -> "Bureau de Poste ..."
+    - "bosta / بوسطة" -> "La Poste ..."
     - "klinik / sbitar" -> "Clinique ..." or "Hôpital ..."
     - "chera3 / شارع" -> "Avenue ..." or "Rue ..."
+    - "nahj / نهج" -> "Rue ..."
+    - "tri9 / طريق" -> "Route de ..."
     - "7ay / حي" -> "Cité ..."
     - "baladiya / بلدية" -> "Municipalité ..."
     - "koucha" -> "Boulangerie ..."
-  - Keep osmQueryFr concise (2 to 6 words, no conversational filler, no "ba7dha" or "près de").
+  - Strip all conversational filler ("noskon", "dari", "ba7dha", "wra", "9oddem", "près de", "à côté de", "tel", "étage", "appartement").
+  - Keep osmQueryFr concise (2 to 6 words) so Google Maps Places Text Search & Geocoding locate the exact building or POI.
+  - Include the neighborhood inside osmQueryFr only when it disambiguates a common chain or street (e.g. "Monoprix Ennasr", "Avenue Habib Bourguiba Tunis").
   - Provide osmQueryAr in Arabic script when helpful (e.g. "جامع مالك بن أنس"), otherwise null.
-- streetOrZone: street, avenue, route, or cité name in standard French if stated; otherwise null.
+  - If the buyer only says they don't know a landmark or wants to drop a pin on the map directly, return places: [].
+- streetOrZone: exact street, avenue, route, residence, or cité name in standard French if stated (including street number if given); otherwise null.
 - floor: apartment or floor if stated (e.g. "2ème étage"); otherwise null.
 - driverNote: building name, door color, or courier directions if stated; otherwise null.
 - Never invent places or coordinates.`;
+
+const MANUAL_PIN_REQUEST_PATTERN =
+  /(?:ab3ath(?:li)?|send(?:\s+me)?|donne(?:-?moi)?|envoye[rz]?|ابعث(?:لي)?|اعطيني|عطيني).*(?:kharita|khareta|map|carte|pin|localisation|position|gps|خريطة|موقع|رابط)|(?:n7eb|je\s+veux|i\s+want|نحب).*(?:n7ot|mettre|drop|pin|placer).*(?:pin|kharita|map|carte|خريطة|موقع)|(?:ma\s*na3rafch|ma\s*3andich|je\s+ne\s+connais\s+pas|no\s+landmark|ما\s*نعرفش|ما\s*عنديش).*(?:rep[eè]re|landmark|معلم)/i;
+
+/** True when the buyer explicitly asks to open the map and place the pin themselves. */
+export function detectManualPinRequest(text: string): boolean {
+  return MANUAL_PIN_REQUEST_PATTERN.test(text.trim());
+}
+
+/** True when a description or extracted query looks like a street address, route, or Plus Code. */
+export function isLikelyStreetAddressQuery(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  if (/\b[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,3}\b/i.test(t)) return true;
+  return /\b(?:\d{1,4}\s+)?(?:rue|avenue|av\.?|boulevard|bd\.?|route|impasse|all[eé]e|lotissement|cit[eé]|r[eé]sidence|imm(?:euble)?|chera3|chere3|nahj|tri9)\b|شارع|نهج|طريق|إقامة/i.test(
+    t,
+  );
+}
 
 function normalizeRelation(
   rel: string | null | undefined,
@@ -156,7 +179,7 @@ export function deterministicLocationInterpretation(req: {
     governorate,
     delegation,
     places,
-    streetOrZone: delegation,
+    streetOrZone: null,
     floor: building.floor,
     driverNote: building.driverNote,
   };

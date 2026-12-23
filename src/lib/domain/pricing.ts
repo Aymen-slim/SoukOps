@@ -7,12 +7,57 @@ import { passesPriceFirewall } from "./firewall";
  * price questions can be answered deterministically.
  */
 
+/** Converts Tunisian Dinars (DT) to integer millimes (1 DT = 1000 millimes). */
+export function dinarsToMillimes(dinars: number): number {
+  if (!Number.isFinite(dinars) || dinars <= 0) return 0;
+  return Math.round(dinars * 1000);
+}
+
+/**
+ * Deterministic conversion from a Shopify decimal price string (in the store's
+ * currency) into integer Tunisian millimes using the store's configured rate.
+ * TND stores use rateToTnd = 1 (e.g. "120.000" -> 120000 millimes).
+ */
+export function shopifyAmountToMillimes(amount: string | number, rateToTnd = 1): number {
+  const raw = typeof amount === "number" ? amount : Number(String(amount).trim().replace(",", "."));
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  const safeRate = Number.isFinite(rateToTnd) && rateToTnd > 0 ? rateToTnd : 1;
+  return Math.round(raw * safeRate * 1000);
+}
+
+/**
+ * Deterministic conversion from integer millimes to a Shopify Admin API decimal
+ * money string. Uses 3 decimals for TND and 2 decimals for other currencies.
+ */
+export function millimesToShopifyAmount(
+  millimes: number,
+  rateToTnd = 1,
+  currencyCode = "TND",
+): string {
+  const safeMillimes = Number.isFinite(millimes) && millimes > 0 ? Math.round(millimes) : 0;
+  const safeRate = Number.isFinite(rateToTnd) && rateToTnd > 0 ? rateToTnd : 1;
+  const decimals = currencyCode.trim().toUpperCase() === "TND" ? 3 : 2;
+  const units = safeMillimes / (1000 * safeRate);
+  return units.toFixed(decimals);
+}
+
+/**
+ * Computes a safe bargaining floor price for imported Shopify products that do
+ * not carry a Wassalha floor price yet. Always guarantees 0 <= floor <= price.
+ */
+export function computeDefaultFloorMillimes(priceMillimes: number, floorPercent = 90): number {
+  if (!Number.isFinite(priceMillimes) || priceMillimes <= 0) return 0;
+  const safePrice = Math.round(priceMillimes);
+  const clampedPct = Math.min(100, Math.max(50, Math.round(floorPercent)));
+  return Math.min(safePrice, Math.max(0, Math.round((safePrice * clampedPct) / 100)));
+}
+
 /** Formats millimes for Derja chat: 120000 -> "120DT", 120500 -> "120,500 DT". */
 export function formatMillimesForChat(millimes: number): string {
   const dinars = Math.floor(millimes / 1000);
   const rest = millimes % 1000;
   if (rest === 0) return `${dinars}DT`;
-  return `${dinars},${String(rest).padEnd(3, "0")} DT`;
+  return `${dinars},${String(rest).padStart(3, "0")} DT`;
 }
 
 /**

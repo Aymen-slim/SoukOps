@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, type Content, type Part } from "@google/genai";
 import { getServerEnv, requireEnv } from "@/lib/env";
+import { recordTracedTokenUsage } from "../trace";
 
 let cached: GoogleGenAI | null = null;
 
@@ -63,6 +64,12 @@ export async function geminiGenerateJson(req: {
       thinkingConfig: { thinkingLevel: toThinkingLevel(req.reasoningEffort ?? "low") },
     },
   });
+  if (response.usageMetadata) {
+    recordTracedTokenUsage({
+      inputTokens: response.usageMetadata.promptTokenCount ?? 0,
+      outputTokens: response.usageMetadata.candidatesTokenCount ?? 0,
+    });
+  }
   return response.text ?? "";
 }
 
@@ -83,6 +90,12 @@ export async function geminiGenerateText(req: {
       thinkingConfig: { thinkingLevel: toThinkingLevel(req.reasoningEffort ?? "low") },
     },
   });
+  if (response.usageMetadata) {
+    recordTracedTokenUsage({
+      inputTokens: response.usageMetadata.promptTokenCount ?? 0,
+      outputTokens: response.usageMetadata.candidatesTokenCount ?? 0,
+    });
+  }
   return response.text ?? "";
 }
 

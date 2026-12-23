@@ -41,12 +41,13 @@ export function nextDraftAction(slots: Record<string, unknown>): NextAction {
     if (list.some((i) => !sizeSlotSatisfied(i))) return "need_size";
     if (!str(slots, "customerName")) return "need_name";
     if (!str(slots, "phone")) return "need_phone";
-    if (!str(slots, "governorate")) return "need_governorate";
-    const landmarks = slots.landmarks;
-    if (!Array.isArray(landmarks) || landmarks.length === 0) return "need_landmark";
     if (str(slots, "confirmedAddressId")) return "need_summary";
     if (slots.pinPending === true) return "awaiting_pin";
-    return "need_pin";
+    if (slots.manualPinRequested === true) return "need_pin";
+    const landmarks = slots.landmarks;
+    if (Array.isArray(landmarks) && landmarks.length > 0) return "need_pin";
+    if (!str(slots, "governorate")) return "need_governorate";
+    return "need_landmark";
   }
   return nextAction(slots);
 }
@@ -75,10 +76,11 @@ export function nextAction(slots: Record<string, unknown>): NextAction {
   if (!sizeSlotSatisfied(slots)) return "need_size";
   if (!str(slots, "customerName")) return "need_name";
   if (!str(slots, "phone")) return "need_phone";
-  if (!str(slots, "governorate")) return "need_governorate";
-  const landmarks = slots.landmarks;
-  if (!Array.isArray(landmarks) || landmarks.length === 0) return "need_landmark";
   if (str(slots, "confirmedAddressId")) return "need_summary";
   if (slots.pinPending === true) return "awaiting_pin";
-  return "need_pin";
+  if (slots.manualPinRequested === true) return "need_pin";
+  const landmarks = slots.landmarks;
+  if (Array.isArray(landmarks) && landmarks.length > 0) return "need_pin";
+  if (!str(slots, "governorate")) return "need_governorate";
+  return "need_landmark";
 }

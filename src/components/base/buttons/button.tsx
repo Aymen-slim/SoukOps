@@ -11,45 +11,45 @@ import { isReactComponent } from "@/utils/is-react-component";
 export const styles = sortCx({
     common: {
         root: [
-            "group relative inline-flex h-max cursor-pointer items-center justify-center whitespace-nowrap outline-brand transition duration-100 ease-linear before:absolute focus-visible:outline-2 focus-visible:outline-offset-2",
+            "group relative inline-flex h-max cursor-pointer items-center justify-center whitespace-nowrap outline-brand transition-[background-color,border-color,color,box-shadow,opacity] duration-150 ease-out before:absolute focus-visible:outline-2 focus-visible:outline-offset-2",
             // When button is used within `InputGroup`
             "in-data-input-wrapper:shadow-xs in-data-input-wrapper:focus:!z-50 in-data-input-wrapper:in-data-leading:-mr-px in-data-input-wrapper:in-data-leading:rounded-r-none in-data-input-wrapper:in-data-leading:before:rounded-r-none in-data-input-wrapper:in-data-trailing:-ml-px in-data-input-wrapper:in-data-trailing:rounded-l-none in-data-input-wrapper:in-data-trailing:before:rounded-l-none",
             // Disabled styles
             "disabled:cursor-not-allowed disabled:opacity-50 in-data-input-wrapper:disabled:opacity-100",
             // Same as `icon` but for SSR icons that cannot be passed to the client as functions.
-            "*:data-icon:pointer-events-none *:data-icon:size-5 *:data-icon:shrink-0 *:data-icon:transition-inherit-all",
+            "*:data-icon:pointer-events-none *:data-icon:size-4 *:data-icon:shrink-0 *:data-icon:transition-inherit-all",
         ].join(" "),
-        icon: "pointer-events-none size-5 shrink-0 transition-inherit-all",
+        icon: "pointer-events-none size-4 shrink-0 transition-inherit-all",
     },
     sizes: {
         xs: {
             root: [
-                "gap-1.5 rounded-none px-2.5 py-1.5 text-sm font-medium data-icon-only:p-2",
+                "gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium data-icon-only:p-2",
                 "in-data-input-wrapper:px-3.5 in-data-input-wrapper:py-2.5 in-data-input-wrapper:data-icon-only:p-2.5",
-                "*:data-icon:size-4 *:data-icon:stroke-[2px]",
+                "*:data-icon:size-3.5 *:data-icon:stroke-[2px]",
             ].join(" "),
             linkRoot: "gap-1 *:data-text:underline-offset-3",
         },
         sm: {
             root: [
-                "gap-1.5 rounded-none px-3.5 py-2 text-sm font-medium data-icon-only:p-2",
+                "gap-1.5 rounded-lg px-3.5 py-2 text-sm font-medium data-icon-only:p-2",
                 "in-data-input-wrapper:px-3.5 in-data-input-wrapper:py-2.5 in-data-input-wrapper:data-icon-only:p-2.5",
             ].join(" "),
             linkRoot: "gap-1 *:data-text:underline-offset-3",
         },
         md: {
             root: [
-                "gap-1.5 rounded-none px-4 py-2.5 text-sm font-medium data-icon-only:p-2.5",
+                "gap-1.5 rounded-lg px-4 py-2.5 text-sm font-medium data-icon-only:p-2.5",
                 "in-data-input-wrapper:gap-1.5 in-data-input-wrapper:px-4 in-data-input-wrapper:text-md in-data-input-wrapper:data-icon-only:p-3",
             ].join(" "),
             linkRoot: "gap-1 *:data-text:underline-offset-4",
         },
         lg: {
-            root: "gap-2 rounded-none px-5 py-2.5 text-md font-medium data-icon-only:p-3",
+            root: "gap-2 rounded-lg px-5 py-2.5 text-md font-medium data-icon-only:p-3",
             linkRoot: "gap-1.5 *:data-text:underline-offset-4",
         },
         xl: {
-            root: "gap-2 rounded-none px-6 py-3 text-md font-medium data-icon-only:p-3.5",
+            root: "gap-2 rounded-lg px-6 py-3 text-md font-medium data-icon-only:p-3.5",
             linkRoot: "gap-1.5 *:data-text:underline-offset-4",
         },
     },
@@ -57,14 +57,26 @@ export const styles = sortCx({
     colors: {
         primary: {
             root: [
-                "bg-[#1D1E1A] text-white ring-1 ring-[#1D1E1A] ring-inset hover:bg-[#27272A] hover:ring-[#27272A] data-loading:bg-[#27272A]",
+                "bg-[#18181B] text-white shadow-[0_1px_2px_rgba(9,9,11,0.1)] ring-1 ring-[#18181B] ring-inset hover:bg-[#27272A] hover:ring-[#27272A] data-loading:bg-[#27272A]",
                 // Icon styles
-                "*:data-icon:text-white/75 hover:*:data-icon:text-white",
+                "*:data-icon:text-white/80 hover:*:data-icon:text-white",
+            ].join(" "),
+        },
+        brand: {
+            root: [
+                "bg-[#1B8A5E] text-white shadow-[0_1px_3px_rgba(27,138,94,0.28)] ring-1 ring-[#1B8A5E] ring-inset hover:bg-[#15704C] hover:ring-[#15704C] data-loading:bg-[#15704C]",
+                "*:data-icon:text-white/85 hover:*:data-icon:text-white",
+            ].join(" "),
+        },
+        pro: {
+            root: [
+                "bg-[#4338CA] text-white shadow-[0_1px_3px_rgba(67,56,202,0.28)] ring-1 ring-[#4338CA] ring-inset hover:bg-[#3730A3] hover:ring-[#3730A3] data-loading:bg-[#3730A3]",
+                "*:data-icon:text-white/85 hover:*:data-icon:text-white",
             ].join(" "),
         },
         secondary: {
             root: [
-                "bg-white text-primary ring-1 ring-[#D4D4D8] ring-inset hover:bg-[#FAFAF9] hover:ring-[#09090B] data-loading:bg-[#FAFAF9]",
+                "bg-white text-primary shadow-[0_1px_2px_rgba(9,9,11,0.03)] ring-1 ring-[#E4E4E7] ring-inset hover:bg-[#F8F8F7] hover:ring-[#D4D4D8] data-loading:bg-[#F8F8F7]",
                 // Icon styles
                 "*:data-icon:text-fg-tertiary hover:*:data-icon:text-fg-primary",
             ].join(" "),
@@ -233,6 +245,7 @@ export const Button: {
     );
 
     const commonProps = {
+        "data-button-tone": color,
         "data-loading": loading ? true : undefined,
         "data-icon-only": isIcon ? true : undefined,
         ...props,
@@ -259,6 +272,7 @@ export const Button: {
                     rel={commonProps.rel}
                     aria-label={commonProps["aria-label"]}
                     aria-current={commonProps["aria-current"]}
+                    data-button-tone={color}
                     data-loading={commonProps["data-loading"]}
                     data-icon-only={commonProps["data-icon-only"]}
                     className={commonProps.className}

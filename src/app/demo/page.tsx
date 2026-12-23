@@ -1,3 +1,4 @@
+import PropertyDemo from "./property-demo";
 import { Suspense } from "react";
 import { SiteBar } from "@/components/site-bar";
 import { getDemoMerchant } from "@/lib/dashboard/merchant";
@@ -41,13 +42,17 @@ async function DemoWithQuery({
   const initialTrack = parseTrack(sp.track);
   const initialProPreset = parseProPreset(sp.preset);
 
+  if (initialTrack === "pro" && initialProPreset === "real_estate") return <PropertyDemo />;
+
   let products: PublicProduct[] = [];
-  try {
-    const supabase = createAdminClient();
-    const merchant = await getDemoMerchant(supabase);
-    if (merchant) products = await loadPublicCatalog(supabase, merchant.id);
-  } catch {
-    products = [];
+  if (initialTrack === "ecommerce") {
+    try {
+      const supabase = createAdminClient();
+      const merchant = await getDemoMerchant(supabase);
+      if (merchant) products = await loadPublicCatalog(supabase, merchant.id);
+    } catch {
+      products = [];
+    }
   }
   return (
     <SimulatorClient

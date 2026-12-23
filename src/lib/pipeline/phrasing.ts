@@ -1,10 +1,15 @@
 import { sparkText } from "@/lib/ai/spark";
 import {
   buildAiControlPromptDirectives,
+  buildKnowledgeBoundaryDirective,
   hasCustomStyleControls,
   maxReplyCharsForLength,
   type WorkspaceAiControls,
 } from "@/lib/context/ai-controls";
+import {
+  passesKnowledgeGroundGuardrail,
+  type DetectedKnowledgeGap,
+} from "@/lib/context/knowledge-gaps";
 import { extractAmountsMillimes, passesPriceFirewall } from "@/lib/domain/firewall";
 import { firewallChecked, formatMillimesForChat } from "@/lib/domain/pricing";
 import type { NextAction } from "@/lib/domain/slots";
@@ -226,48 +231,30 @@ export async function phraseNegotiationReply(
   return { text: fallback, source: "template" };
 }
 
-const ASSISTANCE: Record<
-  ReplyLanguage,
-  Record<"ask_delivery" | "ask_policy" | "track_order_ordered" | "track_order_none", string>
-> = {
+const ASSISTANCE = {
   derja: {
-    ask_delivery:
-      "El livraison tethseb 3la el wilaya mte3ek w tet2akked fel récap 9bal ma takked. Généralement el commande tet7adhar ba3d ma el vendeur yakkedha, w nwassloulek el wa9t el mou2akked m3a el vendeur.",
-    ask_policy:
-      "Ken el taille ma jech mrigel, tnajem tbeddelha m3a el vendeur ba3d el livraison 3la 7seb el disponibilité. 9olli el taille el jdida w nbeddelha lek fel commande taw ken ma tb3attech.",
-    track_order_ordered:
-      "El commande mte3ek mtakkda w 3and el vendeur taw. Yab3atlek el mise à jour mta3 el envoi ki tetb3at.",
-    track_order_none:
-      "Mazelt ma l9it commande mtakkda b esmek fel conversation hethi. Ken akkadt deja, el vendeur taw ykabarek b el envoi.",
+    ask_delivery: "Masrouf el livraison yodhhorlek fel récap 9bal ma t2akked.",
+    ask_policy: "Ma 3andich el détail hedha. Lazem netthabet m3a el boutique.",
+    track_order_ordered: "L9it el commande, ama ma 3andich mise à jour 3al livraison.",
+    track_order_none: "Ma l9itech commande mtakkda fel conversation hedhi.",
   },
   fr: {
-    ask_delivery:
-      "La livraison est calculée selon votre gouvernorat et confirmée dans le récapitulatif avant validation. En général, la commande est préparée après confirmation du vendeur, et le délai confirmé vous est communiqué avec lui.",
-    ask_policy:
-      "Si la taille ne convient pas, vous pouvez l'échanger avec le vendeur après la livraison selon les disponibilités. Dites-moi la nouvelle taille et je la change dans la commande si elle n'est pas encore expédiée.",
-    track_order_ordered:
-      "Votre commande est confirmée et chez le vendeur. Il vous enverra la mise à jour d'expédition dès l'envoi.",
-    track_order_none:
-      "Je ne trouve pas encore de commande confirmée à votre nom dans cette conversation. Si vous avez déjà confirmé, le vendeur vous informera de l'envoi.",
+    ask_delivery: "Les frais de livraison s’affichent avant de confirmer la commande.",
+    ask_policy: "Je dois vérifier ce point avec la boutique.",
+    track_order_ordered: "J’ai retrouvé la commande, mais je n’ai pas de nouvelles de la livraison.",
+    track_order_none: "Je ne vois pas de commande confirmée dans cette conversation.",
   },
   en: {
-    ask_delivery:
-      "Delivery is calculated from your governorate and confirmed in the summary before you confirm. Orders are usually prepared after the seller confirms, and the confirmed timing is shared with the seller.",
-    ask_policy:
-      "If the size is not right, you can exchange it with the seller after delivery, subject to availability. Tell me the new size and I will update the order if it has not shipped yet.",
-    track_order_ordered:
-      "Your order is confirmed and with the seller now. They will send you the shipping update once it ships.",
-    track_order_none:
-      "I can't find a confirmed order under your name in this conversation yet. If you already confirmed, the seller will update you on shipping.",
+    ask_delivery: "You’ll see the delivery fee before you confirm the order.",
+    ask_policy: "I need to check that with the shop.",
+    track_order_ordered: "I found the order, but I don’t have a delivery update yet.",
+    track_order_none: "I can’t find a confirmed order in this chat.",
   },
   ar: {
-    ask_delivery:
-      "التوصيل يُحسب حسب ولايتك ويتأكد في الملخص قبل التأكيد. عادة تُحضّر الطلبات بعد تأكيد البائع، ويُشاركك الوقت المؤكد مع البائع.",
-    ask_policy:
-      "إذا لم يناسبك المقاس، يمكنك تبديله مع البائع بعد التوصيل حسب التوفر. قل لي المقاس الجديد وأبدّله في الطلب إذا لم يُرسل بعد.",
-    track_order_ordered: "طلبك مؤكد وعند البائع الآن. سيبعث لك تحديث الشحن عند الإرسال.",
-    track_order_none:
-      "لا أجد بعد طلبًا مؤكدًا باسمك في هذه المحادثة. إذا أكدت من قبل، فسيخبرك البائع بالشحن.",
+    ask_delivery: "مصاريف التوصيل تظهر قبل تأكيد الطلب.",
+    ask_policy: "يلزمني نتثبّت من المحلّ في النقطة هاذي.",
+    track_order_ordered: "لقيت الطلبية، أما ما عنديش جديد على التوصيل.",
+    track_order_none: "ما لقيتش طلبية مؤكدة في المحادثة هاذي.",
   },
 };
 
@@ -321,6 +308,14 @@ export interface SellerReplyFacts {
   draftChangeNote?: string | null;
   /** Workspace reply controls (length, style, emoji level, language mode). */
   controls?: WorkspaceAiControls;
+  /** Detected unverified factual gap (enforces honest deferral when strictKnowledgeOnly is on). */
+  knowledgeGap?: DetectedKnowledgeGap;
+  /** Verified free-delivery progress hint computed deterministically from pricing.ts. */
+  freeDeliveryHint?: string | null;
+  /** Honest real stock count (1..3) for subtle scarcity clarity, never invented. */
+  lowStockCount?: number | null;
+  /** Buyer hesitation/objection context so the AI reassures warmly using verified policies only. */
+  hesitationHint?: string | null;
   /** Optional custom deadline override (defaults to PHRASE_DEADLINE_MS). */
   deadlineMs?: number;
   fallbackText: string;
@@ -356,6 +351,10 @@ function nextStepInstruction(
   }
 }
 
+function isSimpleQuestion(situation: SellerReplyFacts["situation"]): boolean {
+  return situation === "price_answer" || situation === "stock_answer" || situation === "delivery_policy";
+}
+
 /** Strict reply discipline: a candidate that re-asks a known slot, or fires
  * several questions at once, is rejected so the bundled template is sent. */
 export function replyViolatesDiscipline(
@@ -364,6 +363,12 @@ export function replyViolatesDiscipline(
 ): boolean {
   const questions = (candidate.match(/[?؟]/g) ?? []).length;
   if (questions > 2) return true;
+  // Keep clarifications ("which size?") possible, but don't turn a factual
+  // question into a request for personal data or an unsolicited checkout.
+  if (isSimpleQuestion(facts.situation) &&
+      /\b(?:esmek|numr(?:o|ou)k|numero mte3ek|win toskon|t7eb (?:nkam\w*|tcom\w*|na3ml\w*|t3addi|t9ayed)|votre (?:nom|numéro|adresse)|(?:voulez|souhaitez)[ -]vous commander|your (?:name|phone|address)|place (?:an|your) order)\b|اسمك|نومروك|رقم (?:الهاتف|تليفونك)|تحب (?:نكمل|تعدّ?ي)/iu.test(candidate)) {
+    return true;
+  }
   if (facts.hasPhone && /(?:chnowa|chnia|a3tini|aatini|9olli|quel|quelle|what|give|donnez|donne|اعطيني|ما هو).{0,40}(?:num(?:ero|éro)?|téléphone|telephone|phone|رقم|هاتف)/i.test(candidate)) {
     return true;
   }
@@ -426,6 +431,15 @@ export function validateSellerCandidateReply(
     return null;
   }
 
+  // Strict Knowledge-Only Guardrail: never allow fabricated answers on unverified gaps
+  const strictKnowledge = facts.controls?.strictKnowledgeOnly ?? true;
+  if (
+    facts.knowledgeGap?.isUnknown &&
+    !passesKnowledgeGroundGuardrail(trimmed, facts.knowledgeGap, strictKnowledge)
+  ) {
+    return null;
+  }
+
   // Price firewall check
   if (!passesPriceFirewall(candidate, allowedSet) || firewallChecked(candidate, allowed) === null) {
     return null;
@@ -437,6 +451,11 @@ export function validateSellerCandidateReply(
     typeof facts.priceMillimes === "number" &&
     !extractAmountsMillimes(candidate).includes(facts.priceMillimes)
   ) {
+    return null;
+  }
+
+  if (facts.situation === "stock_answer" && facts.stock === 0) {
+    // A positive answer or a vague invitation would misrepresent the last available unit.
     return null;
   }
 
@@ -452,6 +471,9 @@ export async function phraseSellerReply(
   facts: SellerReplyFacts,
   conversationId?: string,
 ): Promise<{ text: string; source: "spark" | "template" }> {
+  if (facts.situation === "stock_answer" && facts.stock === 0) {
+    return { text: facts.fallbackText, source: "template" };
+  }
   const allowedSet = new Set<number>();
   if (typeof facts.priceMillimes === "number" && facts.priceMillimes > 0) {
     allowedSet.add(facts.priceMillimes);
@@ -491,10 +513,16 @@ export async function phraseSellerReply(
               : null;
   const shouldIncludeNextStep =
     facts.situation !== "greeting" &&
-    !(facts.situation === "general_qa" && !facts.productName);
+    !(facts.situation === "general_qa" && !facts.productName) &&
+    !isSimpleQuestion(facts.situation) &&
+    !facts.knowledgeGap?.isUnknown;
   const askInstruction = [
-    askLead,
-    shouldIncludeNextStep
+    facts.knowledgeGap?.isUnknown
+      ? `UNVERIFIED QUESTION ("${facts.knowledgeGap.canonicalQuestion}"): Do NOT invent or guess an answer. Warmly let the buyer know you will check with the shop owner and reply with the exact info.`
+      : askLead,
+    isSimpleQuestion(facts.situation)
+      ? "A brief answer is enough. Do not add a sales pitch, ask for contact details or start checkout. Only clarify what you need to answer this question."
+      : shouldIncludeNextStep
       ? nextStepInstruction(facts.nextAction, Boolean(facts.size), facts.askHint, facts.askBundle, facts.sizeAsk)
       : null,
   ]
@@ -509,21 +537,23 @@ export async function phraseSellerReply(
   const controls = facts.controls ?? sellerControlsFor(conversationId);
   const effectiveLang = effectiveReplyLanguage(conversationId);
   const lengthAndStyleBlock = buildAiControlPromptDirectives(controls, effectiveLang);
+  const knowledgeBoundary = buildKnowledgeBoundaryDirective(controls.strictKnowledgeOnly);
   const factsWithControls: SellerReplyFacts = { ...facts, controls };
 
   try {
     const raw = await sparkTextWithDeadline({
       system: applyVoice(
-        "You are a real, warm, friendly Tunisian shop owner texting directly on WhatsApp/Instagram in natural Tunisian Derja (Arabizi). " +
-        "Talk like a real human running your own boutique — NEVER like a fixed template, script, or form. " +
+        "Write a short, natural message for a Tunisian shop. Follow the customer's language and script and the shop's language settings. " +
+        "Talk like a real human running your own boutique — NEVER like a fixed template, pushy script, or form. " +
         "CRITICAL RULES:\n" +
-        "1. Answer what the buyer ACTUALLY asked first using the Shop Knowledge & Live Owner Context (products, stock, delivery fees, policies, hours, promos, calendar schedule). Never ignore their question!\n" +
+        "1. Answer what the buyer ACTUALLY asked first using ONLY the Shop Knowledge & Live Owner Context (products, stock, delivery fees, policies, hours, promos, calendar schedule). Never ignore their question!\n" +
         "2. Acknowledge any new detail they just gave and NEVER re-ask information marked as already recorded or already answered in Recent Conversation.\n" +
         "3. Vary your phrasing naturally across turns — do not repeat identical greetings if you already greeted them.\n" +
-        "4. If an order is in progress, gently weave in ONLY the next needed detail in 'Next step to ask' (at most 1-2 question marks total).\n" +
+        "4. If an order is in progress, gently weave in ONLY the next needed detail in 'Next step to ask' (at most 1-2 question marks total). Never push or interrogate someone just asking a quick question.\n" +
         `5. Money firewall: NEVER invent or alter any price or delivery fee. Only amounts you may write: ${allowedListText}. Write prices cleanly like 110DT or 7DT.\n` +
-        `6. ${lengthAndStyleBlock}\n` +
-        "7. No markdown headings or bullet templates.",
+        `6. ${knowledgeBoundary}\n` +
+        `7. ${lengthAndStyleBlock}\n` +
+        "8. No markdown headings or bullet templates.",
         conversationId,
         controls,
       ),
@@ -534,6 +564,11 @@ export async function phraseSellerReply(
         `Buyer just said: ${facts.buyerText || "(sent product image)"}`,
         `Known order info:\n${knownParts.join("\n") || "None yet"}`,
         typeof facts.stock === "number" ? `Stock count: ${facts.stock}` : null,
+        typeof facts.lowStockCount === "number" && facts.lowStockCount > 0 && facts.lowStockCount <= 3
+          ? `Honest stock note: Only ${facts.lowStockCount} piece(s) left in stock right now.`
+          : null,
+        facts.freeDeliveryHint ? facts.freeDeliveryHint : null,
+        facts.hesitationHint ? `Buyer hesitation context (reassure warmly using verified shop knowledge ONLY): ${facts.hesitationHint}` : null,
         `Next step to ask: ${askInstruction || "Reply helpfully and naturally."}`,
       ]
         .filter(Boolean)

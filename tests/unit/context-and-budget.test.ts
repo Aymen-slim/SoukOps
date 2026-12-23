@@ -209,8 +209,8 @@ beforeEach(() => {
   sparkJsonMock.mockReset();
   sparkTextMock.mockReset();
   embedTextsMock.mockReset();
-  sendTextMock.mockReset().mockResolvedValue(undefined);
-  sendPinLinkMock.mockReset().mockResolvedValue(undefined);
+  sendTextMock.mockReset().mockResolvedValue({ ok: true, status: "simulated" });
+  sendPinLinkMock.mockReset().mockResolvedValue({ ok: true, status: "simulated" });
 });
 
 afterEach(() => {
@@ -360,6 +360,7 @@ describe("Input-Driven Model Call Budget (1 smart Gemini call for chat, 0 when n
     expect(sendTextMock).toHaveBeenCalledTimes(1);
     expect(sendTextMock.mock.calls[0]![1]).toContain("CNAM");
     expect(sendTextMock.mock.calls[0]![1]).toContain("parking");
+    expect(sendTextMock.mock.calls[0]![1]).not.toMatch(/80DT|ta7jez/);
   });
 
   it("uses 0 AI calls for deterministic Doctor prescription asks and human takeover requests", async () => {

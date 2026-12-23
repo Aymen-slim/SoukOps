@@ -301,6 +301,91 @@ export function findCalendarConflicts<T extends ConflictCheckItem>(
   });
 }
 
+export interface OpenCalendarSlot {
+  startAt: string;
+  endAt: string;
+  date: string;
+  time: string;
+  label: string;
+  buttonTitle: string;
+}
+
+const WEEKDAY_SHORT_FR = ["Dim", "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam"] as const;
+
+/**
+ * Deterministically computes the next N open Africa/Tunis booking slots
+ * that do not overlap any active busy calendar events.
+ * Skips Sundays by default and checks standard Tunisia daytime hours (09:00–17:30).
+ */
+export function findNextAvailableSlots<T extends ConflictCheckItem>(
+  busyEvents: T[],
+  opts?: {
+    referenceDate?: Date;
+    durationMinutes?: number;
+    count?: number;
+    startHour?: number;
+    endHour?: number;
+    skipSunday?: boolean;
+  },
+): OpenCalendarSlot[] {
+  const ref = opts?.referenceDate ?? new Date();
+  const duration = Math.max(15, Math.min(480, opts?.durationMinutes ?? 60));
+  const count = Math.max(1, Math.min(5, opts?.count ?? 3));
+  const startHour = opts?.startHour ?? 9;
+  const endHour = opts?.endHour ?? 17;
+  const skipSunday = opts?.skipSunday ?? true;
+
+  const refMs = ref.getTime();
+  const baseYmd = tunisYmdFromDate(ref);
+  const candidateHours = [10, 11, 14, 15, 16, 9, 12, 13].filter(
+    (h) => h >= startHour && h + duration / 60 <= endHour + 0.5,
+  );
+  // Keep chronological order within each day
+  const orderedHours = [...new Set(candidateHours)].sort((a, b) => a - b);
+
+  const results: OpenCalendarSlot[] = [];
+
+  for (let dayOffset = 0; dayOffset <= 10 && results.length < count; dayOffset++) {
+    const ymd = addDaysYmd(baseYmd, dayOffset);
+    const dow = dayOfWeekYmd(ymd);
+    if (skipSunday && dow === 0) continue;
+
+    for (const hour of orderedHours) {
+      if (results.length >= count) break;
+      const startIso = tunisLocalToUtcIso(ymd, hour, 0);
+      const startMs = Date.parse(startIso);
+      // Require at least 45 minutes lead time from referenceDate
+      if (startMs < refMs + 45 * 60_000) continue;
+      const endIso = new Date(startMs + duration * 60_000).toISOString();
+      const conflicts = findCalendarConflicts(startIso, endIso, busyEvents);
+      if (conflicts.length > 0) continue;
+
+      const formatted = formatTunisDateTime(startIso);
+      const endFormatted = formatTunisDateTime(endIso);
+      const dayTag =
+        dayOffset === 0
+          ? "Auj."
+          : dayOffset === 1
+            ? "Demain"
+            : `${WEEKDAY_SHORT_FR[dow]} ${pad2(ymd.day)}/${pad2(ymd.month)}`;
+      const hourStr = `${pad2(hour)}h00`;
+      results.push({
+        startAt: startIso,
+        endAt: endIso,
+        date: formatted.date,
+        time: formatted.time,
+        label: `${dayTag} ${formatted.time}–${endFormatted.time} (${formatted.date})`,
+        buttonTitle: `${dayTag} ${hourStr}`.slice(0, 20),
+      });
+      // Limit to at most 2 slots per day so suggestions span multiple days cleanly
+      const sameDayCount = results.filter((r) => r.date === formatted.date).length;
+      if (sameDayCount >= 2) break;
+    }
+  }
+
+  return results;
+}
+
 function toGoogleUtcStamp(iso: string): string {
   const d = new Date(iso);
   return (

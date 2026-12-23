@@ -40,12 +40,17 @@ describe("Dual-track workspace routing & isolation", () => {
 });
 
 describe("Tunisia-first Creator & Professional presets", () => {
-  it("ships valid services, floor prices, opportunities, alerts, and briefings for all 4 presets", () => {
+  it("ships valid services, floor prices, opportunities, alerts, and briefings for service presets and an empty agency catalog", () => {
     for (const category of PRO_CATEGORIES) {
       const pack = PRO_PRESETS[category];
       expect(pack.id).toBe(category);
-      expect(pack.services.length).toBeGreaterThan(0);
-      expect(pack.sampleOpportunities.length).toBeGreaterThan(0);
+      if (category === "real_estate") {
+        expect(pack.services).toEqual([]);
+        expect(pack.sampleOpportunities).toEqual([]);
+      } else {
+        expect(pack.services.length).toBeGreaterThan(0);
+        expect(pack.sampleOpportunities.length).toBeGreaterThan(0);
+      }
       expect(pack.welcomeBriefing.highlights.length).toBeGreaterThan(0);
 
       for (const service of pack.services) {

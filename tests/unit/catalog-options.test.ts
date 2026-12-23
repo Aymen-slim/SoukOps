@@ -10,6 +10,27 @@ import { nextAction, nextDraftAction } from "@/lib/domain/slots";
 import { deliverySlipQrPayload, renderDeliverySlip, slipPinError } from "@/lib/couriers/slip";
 
 describe("flexible catalog", () => {
+  it("corrects M to L on the same product without keeping a stale price or stock", () => {
+    const slots: Record<string, unknown> = {
+      matchedProductId: "p1", sizePolicy: "options", optionNames: ["Size"],
+      optionChoices: { Size: ["M","L","XL"] },
+      variants: [
+        {id:"vm",optionValues:{Size:"M"},stock:4,priceMillimes:50000},
+        {id:"vl",optionValues:{Size:"L"},stock:1,priceMillimes:52000},
+        {id:"vxl",optionValues:{Size:"XL"},stock:0,priceMillimes:54000},
+      ],
+    };
+    captureOptionAnswer(slots, "Fama taille M?");
+    expect(slots.variantId).toBe("vm");
+    captureOptionAnswer(slots, "C’est quoi l’adresse ?");
+    expect(slots.variantId).toBe("vm");
+    captureOptionAnswer(slots, "L plutôt, 3aychek");
+    expect(slots).toMatchObject({matchedProductId:"p1",variantId:"vl",variantStock:1,variantPriceMillimes:52000});
+    expect(captureOptionAnswer(slots, "Et XL?").stockout).toBe(true);
+    expect(slots.variantId).toBeUndefined();
+    expect(slots.variantPriceMillimes).toBeUndefined();
+    expect(slots.variantStock).toBeUndefined();
+  });
   it("keeps a missing size policy on the clothing path", () => {
     expect(nextAction({ matchedProductId: "p1" })).toBe("need_size");
     expect(nextAction({ matchedProductId: "p1", size: "L" })).toBe("need_name");

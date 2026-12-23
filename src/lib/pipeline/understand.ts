@@ -2,6 +2,7 @@ import { z } from "zod";
 import { sparkJson } from "@/lib/ai/spark";
 import {
   buildAiControlPromptDirectives,
+  buildKnowledgeBoundaryDirective,
   DEFAULT_AI_CONTROLS,
   type WorkspaceAiControls,
 } from "@/lib/context/ai-controls";
@@ -79,8 +80,18 @@ export const understandSchema = z.object({
 
 export type Understanding = z.infer<typeof understandSchema>;
 
+const ecomKnowledgeGapZod = z
+  .object({
+    isUnknown: z.boolean(),
+    topicKey: z.string().nullable(),
+    questionSummary: z.string().nullable(),
+  })
+  .optional()
+  .default({ isUnknown: false, topicKey: null, questionSummary: null });
+
 export const understandAndReplySchema = understandSchema.extend({
   matchedCatalogProductName: z.string().nullable(),
+  knowledgeGap: ecomKnowledgeGapZod,
   replyText: z.string().nullable(),
 });
 
@@ -301,11 +312,22 @@ const understandAndReplyJsonSchema: Record<string, unknown> = {
   required: [
     ...(understandJsonSchema.required as string[]),
     "matchedCatalogProductName",
+    "knowledgeGap",
     "replyText",
   ],
   properties: {
     ...(understandJsonSchema.properties as Record<string, unknown>),
     matchedCatalogProductName: nullableString,
+    knowledgeGap: {
+      type: "object",
+      additionalProperties: false,
+      required: ["isUnknown", "topicKey", "questionSummary"],
+      properties: {
+        isUnknown: { type: "boolean" },
+        topicKey: nullableString,
+        questionSummary: nullableString,
+      },
+    },
     replyText: nullableString,
   },
 };
@@ -336,9 +358,11 @@ export async function understandAndReply(req: {
   controls?: WorkspaceAiControls;
   nextStepHint?: string;
   allowedMillimes?: number[];
+  conversionHint?: string | null;
 }): Promise<{
   understanding: Understanding;
   matchedCatalogProductName: string | null;
+  knowledgeGap: { isUnknown: boolean; topicKey: string | null; questionSummary: string | null };
   replyText: string | null;
 }> {
   const allowSize = req.business?.profile.extractSize ?? true;
@@ -348,6 +372,7 @@ export async function understandAndReply(req: {
       ? "Write replyText in natural Tunisian Derja written in Arabic script (not formal MSA, not Arabizi)."
       : UNIFIED_LANGUAGE_LINE[req.language];
   const controlDirectives = buildAiControlPromptDirectives(controls, req.language);
+  const knowledgeBoundary = buildKnowledgeBoundaryDirective(controls.strictKnowledgeOnly);
 
   const allowedFormatted =
     req.allowedMillimes && req.allowedMillimes.length > 0
@@ -358,14 +383,18 @@ export async function understandAndReply(req: {
     SYSTEM,
     req.business ? `- ${req.business.promptLine}` : null,
     "",
+    knowledgeBoundary,
+    "",
     "ADDITIONAL UNIFIED FIELDS:",
     "- matchedCatalogProductName: If the buyer clearly refers to a specific product from the Active Product Catalog below (by name, color, or clear match), copy its EXACT catalog name here; otherwise null.",
+    "- knowledgeGap: Set isUnknown=true with a short snake_case topicKey (e.g. 'payment_flouci', 'sunday_hours', 'material_cotton', 'international_shipping') and plain-English questionSummary whenever the buyer asks a concrete factual/policy/spec question NOT explicitly answered in Shop Knowledge & Live Owner Context below. Otherwise isUnknown=false and null fields.",
     "- replyText: Write a genuine, human-sounding reply (no markdown headings or bullet templates) as this shop's owner texting on WhatsApp/Instagram:",
     `  * ${languageDirective}`,
     `  * ${controlDirectives.replace(/\n/g, "\n  * ")}`,
-    "  * Answer what the buyer ACTUALLY asked first using the Shop Knowledge & Live Owner Context (products, prices, stock, variants, delivery fees, free delivery threshold, hours, policies, promos, calendar schedule).",
+    "  * Answer what the buyer ACTUALLY asked first using ONLY the Shop Knowledge & Live Owner Context (products, prices, stock, variants, delivery fees, free delivery threshold, hours, policies, promos, calendar schedule).",
+    "  * If knowledgeGap.isUnknown is true, DO NOT guess or invent an answer — warmly say you'll verify with the shop owner and get right back with the exact answer.",
     "  * Remember the Recent Conversation so you never repeat greetings or re-ask details already given.",
-    "  * Gently ask for at most ONE next missing order detail only if the buyer is ordering (do not interrogate a casual browser).",
+    "  * For a simple price, stock, delivery or policy question, give the shortest useful answer and stop. A product mention alone is not an order. Ask for the next missing detail only when the buyer wants to order. Match their script and natural mix of languages.",
     `  * MONEY FIREWALL: Only write money amounts from this verified list: ${allowedFormatted}. NEVER invent prices, delivery fees, or unauthorized discounts.`,
   ]
     .filter(Boolean)
@@ -375,6 +404,7 @@ export async function understandAndReply(req: {
     req.shopContext ? `Shop Knowledge & Live Owner Context:\n${req.shopContext}` : null,
     req.conversationHistory ? `Recent Conversation:\n${req.conversationHistory}` : null,
     req.context ? `Current order draft (already recorded): ${req.context}` : null,
+    req.conversionHint ? `Verified helpful note: ${req.conversionHint}` : null,
     req.nextStepHint ? `Next missing order step (if ordering): ${req.nextStepHint}` : null,
     `Buyer message: ${req.text}`,
   ]
@@ -392,16 +422,18 @@ export async function understandAndReply(req: {
       tier: "fast_multimodal",
       languageHint: req.language,
     });
-    const { matchedCatalogProductName, replyText, ...extracted } = raw;
+    const { matchedCatalogProductName, knowledgeGap, replyText, ...extracted } = raw;
     return {
       understanding: applyDeterministicFallbacks(req.text, extracted, req.expectingSize, allowSize),
       matchedCatalogProductName: matchedCatalogProductName?.trim() || null,
+      knowledgeGap: knowledgeGap ?? { isUnknown: false, topicKey: null, questionSummary: null },
       replyText: replyText?.trim() || null,
     };
   } catch {
     return {
       understanding: applyDeterministicFallbacks(req.text, EMPTY_UNDERSTANDING, req.expectingSize, allowSize),
       matchedCatalogProductName: null,
+      knowledgeGap: { isUnknown: false, topicKey: null, questionSummary: null },
       replyText: null,
     };
   }

@@ -1,6 +1,7 @@
 import OpenAI from "openai";
 import { toFile } from "openai";
 import { getServerEnv, requireEnv } from "@/lib/env";
+import { recordTracedTokenUsage } from "../trace";
 
 let cached: OpenAI | null = null;
 
@@ -56,12 +57,24 @@ export async function openaiGenerateJson(req: {
       ...basePayload,
       ...(req.reasoningEffort ? { reasoning_effort: req.reasoningEffort } : {}),
     });
+    if (completion.usage) {
+      recordTracedTokenUsage({
+        inputTokens: completion.usage.prompt_tokens ?? 0,
+        outputTokens: completion.usage.completion_tokens ?? 0,
+      });
+    }
     return completion.choices[0]?.message?.content ?? "";
   } catch (err) {
     // Some OpenAI snapshots reject reasoning_effort; retry once without it if 400.
     const msg = err instanceof Error ? err.message : String(err);
     if (req.reasoningEffort && /reasoning_effort|unsupported/i.test(msg)) {
       const completion = await client.chat.completions.create(basePayload);
+      if (completion.usage) {
+        recordTracedTokenUsage({
+          inputTokens: completion.usage.prompt_tokens ?? 0,
+          outputTokens: completion.usage.completion_tokens ?? 0,
+        });
+      }
       return completion.choices[0]?.message?.content ?? "";
     }
     throw err;
@@ -93,11 +106,23 @@ export async function openaiGenerateText(req: {
       },
       options,
     );
+    if (completion.usage) {
+      recordTracedTokenUsage({
+        inputTokens: completion.usage.prompt_tokens ?? 0,
+        outputTokens: completion.usage.completion_tokens ?? 0,
+      });
+    }
     return completion.choices[0]?.message?.content ?? "";
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (req.reasoningEffort && /reasoning_effort|unsupported/i.test(msg)) {
       const completion = await client.chat.completions.create(basePayload, options);
+      if (completion.usage) {
+        recordTracedTokenUsage({
+          inputTokens: completion.usage.prompt_tokens ?? 0,
+          outputTokens: completion.usage.completion_tokens ?? 0,
+        });
+      }
       return completion.choices[0]?.message?.content ?? "";
     }
     throw err;

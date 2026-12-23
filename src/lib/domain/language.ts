@@ -37,8 +37,9 @@ const ARABIC_SCRIPT = /[\u0600-\u06FF]/g;
 const DERJA_ARABIC =
   /(نحب|نحبّ|بقداش|بقدّاش|قداش|شحال|فما|فمّة|برشا|برشة|توا|توّة|كيفاش|علاش|وين|شنو|شنوة|اشنو|هكا|هكّة|هذاكا|ياسر|برك|مريقل|عيشك|ابعتلي|ابعثلي|نكمّلو|نكملو|متاعي|متاعك)/;
 const DERJA_STRONG =
-  /\b(n7eb|n7ab|b9addech|b9adech|b9adech|mawjoud|mawjouda|3aychek|mrigel|chnowa|chnia|win\s+toskon|noskon|el\s+produit|hedha|hedhi|taw|barcha|fama|famma|yasser|na9esli|ghalia|soumou|ab3atli|ousifli|nkammlou|tkammel|esmek|numeri|wilaya|a9reb|ba7dha|9rib|ch7al)\b/i;
-const DERJA_DIGIT_WORD = /\b\w*[23579]\w*\b/;
+  /\b(nheb|nekri|fih|najem|ghodwa|salem|n7eb|n7ab|b9addech|b9adech|b9adech|mawjoud|mawjouda|3aychek|mrigel|chnowa|chnia|win\s+toskon|noskon|el\s+produit|hedha|hedhi|taw|barcha|fama|famma|yasser|na9esli|ghalia|soumou|ab3atli|ousifli|nkammlou|tkammel|esmek|numeri|wilaya|a9reb|ba7dha|9rib|ch7al)\b/i;
+// A price, listing ID, time or room count alone is not an Arabizi word.
+const DERJA_DIGIT_WORD = /\b(?![23579](?:dt|tnd|kg|xl|pm|am)\b)(?:[a-z]+[23579][a-z]+|[23579][a-z]{2,})\b/i;
 const FR_WORDS =
   /\b(bonjour|bonsoir|salut|merci|je|vous|votre|vos|veux|voudrais|commander|commande|prix|livraison|livrer|adresse|disponible|taille|couleur|combien|quel|quelle|quels|quelles|est-ce|stp|s'il vous plaît|monsieur|madame|produit|article|acheter|livrez|gouvernorat)\b/gi;
 const EN_WORDS =

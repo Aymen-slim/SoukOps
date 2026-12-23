@@ -35,7 +35,7 @@ describe("buildAck (Day 2 interim reply)", () => {
   it("answers a price question with the catalog price, never the address question", () => {
     const reply = buildPriceReply("Sweat jaune", 110_000, { size: "L" }, 4);
     expect(reply).toContain("110DT");
-    expect(reply).toContain("esmek");
+    expect(reply).not.toMatch(/esmek|numro|téléphone|[?؟]/i);
     expect(reply).not.toContain("Win toskon");
     expect(reply).not.toMatch(/wilaya|landmark/i);
   });
@@ -43,7 +43,7 @@ describe("buildAck (Day 2 interim reply)", () => {
   it("answers a stock question directly", () => {
     expect(buildStockReply("Sweat jaune", 4, { size: "L" })).toContain("mawjoud fel stock");
     expect(buildStockReply("Sweat jaune", 0, {})).toContain("kemmel fel stock");
-    expect(buildStockReply("Sweat jaune", 4, { size: "L" })).toContain("esmek");
+    expect(buildStockReply("Sweat jaune", 4, { size: "L" })).not.toMatch(/esmek|numro|téléphone|[?؟]/i);
     expect(buildStockReply("Sweat jaune", 4, { size: "L" })).not.toContain("Win toskon");
   });
 

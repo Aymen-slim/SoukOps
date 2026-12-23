@@ -14,6 +14,7 @@ export async function insertOut(
   kind: string,
   body: string,
   mediaPath?: string,
+  externalId?: string,
 ): Promise<void> {
   const supabase = createAdminClient();
   const { error } = await supabase.from("messages").insert({
@@ -22,8 +23,9 @@ export async function insertOut(
     kind,
     body,
     media_path: mediaPath ?? null,
+    external_id: externalId ?? null,
   });
-  if (error) throw new Error(`simulator send failed: ${error.message}`);
+  if (error) throw new Error("Could not save outgoing message");
 }
 
 export const simulatorAdapter: ChannelAdapter = {

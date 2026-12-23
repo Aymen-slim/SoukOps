@@ -22,6 +22,12 @@ export type DerjaScriptPref = (typeof DERJA_SCRIPTS)[number];
 export const CALENDAR_AUTO_BOOK_MODES = ["tentative", "confirmed", "manual"] as const;
 export type CalendarAutoBookMode = (typeof CALENDAR_AUTO_BOOK_MODES)[number];
 
+export const PRO_SALES_STYLES = ["consultative", "friendly_no_push", "direct"] as const;
+export type ProSalesStyle = (typeof PRO_SALES_STYLES)[number];
+
+export const KNOWLEDGE_ALERT_THRESHOLDS = [1, 2, 3] as const;
+export type KnowledgeAlertThreshold = (typeof KNOWLEDGE_ALERT_THRESHOLDS)[number];
+
 export const ALL_BUYER_LANGUAGES: readonly BuyerLanguage[] = ["derja", "fr", "ar", "en"];
 
 export interface WorkspaceAiControls {
@@ -33,6 +39,9 @@ export interface WorkspaceAiControls {
   allowedLanguages: BuyerLanguage[];
   derjaScript: DerjaScriptPref;
   calendarAutoBook: CalendarAutoBookMode;
+  strictKnowledgeOnly: boolean;
+  knowledgeAlertThreshold: KnowledgeAlertThreshold;
+  proSalesStyle: ProSalesStyle;
 }
 
 export const DEFAULT_AI_CONTROLS: WorkspaceAiControls = {
@@ -44,6 +53,9 @@ export const DEFAULT_AI_CONTROLS: WorkspaceAiControls = {
   allowedLanguages: ["derja", "fr", "ar", "en"],
   derjaScript: "auto",
   calendarAutoBook: "tentative",
+  strictKnowledgeOnly: true,
+  knowledgeAlertThreshold: 2,
+  proSalesStyle: "consultative",
 };
 
 export const workspaceAiControlsPatchSchema = z.object({
@@ -55,6 +67,9 @@ export const workspaceAiControlsPatchSchema = z.object({
   allowedLanguages: z.array(z.enum(["derja", "fr", "ar", "en"])).min(1).max(4).optional(),
   derjaScript: z.enum(DERJA_SCRIPTS).optional(),
   calendarAutoBook: z.enum(CALENDAR_AUTO_BOOK_MODES).optional(),
+  strictKnowledgeOnly: z.boolean().optional(),
+  knowledgeAlertThreshold: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
+  proSalesStyle: z.enum(PRO_SALES_STYLES).optional(),
 });
 
 export type WorkspaceAiControlsPatch = z.infer<typeof workspaceAiControlsPatchSchema>;
@@ -85,6 +100,12 @@ export function normalizeWorkspaceAiControls(
   allowedSet.add(primaryLanguage);
   const allowedLanguages = ALL_BUYER_LANGUAGES.filter((l) => allowedSet.has(l));
 
+  const rawThreshold = obj.knowledgeAlertThreshold;
+  const knowledgeAlertThreshold: KnowledgeAlertThreshold =
+    rawThreshold === 1 || rawThreshold === 2 || rawThreshold === 3
+      ? rawThreshold
+      : DEFAULT_AI_CONTROLS.knowledgeAlertThreshold;
+
   return {
     replyLength: isOneOf(obj.replyLength, REPLY_LENGTHS) ? obj.replyLength : DEFAULT_AI_CONTROLS.replyLength,
     replyStyle: isOneOf(obj.replyStyle, REPLY_STYLES) ? obj.replyStyle : DEFAULT_AI_CONTROLS.replyStyle,
@@ -96,6 +117,14 @@ export function normalizeWorkspaceAiControls(
     calendarAutoBook: isOneOf(obj.calendarAutoBook, CALENDAR_AUTO_BOOK_MODES)
       ? obj.calendarAutoBook
       : DEFAULT_AI_CONTROLS.calendarAutoBook,
+    strictKnowledgeOnly:
+      typeof obj.strictKnowledgeOnly === "boolean"
+        ? obj.strictKnowledgeOnly
+        : DEFAULT_AI_CONTROLS.strictKnowledgeOnly,
+    knowledgeAlertThreshold,
+    proSalesStyle: isOneOf(obj.proSalesStyle, PRO_SALES_STYLES)
+      ? obj.proSalesStyle
+      : DEFAULT_AI_CONTROLS.proSalesStyle,
   };
 }
 
@@ -227,6 +256,22 @@ export function buildAiControlPromptDirectives(
     controls.emojiLevel,
     language,
   )}`;
+}
+
+/**
+ * Deterministic strict knowledge boundary rule so the AI NEVER invents facts
+ * outside verified workspace knowledge.
+ */
+export function buildKnowledgeBoundaryDirective(strictKnowledgeOnly = true): string {
+  if (!strictKnowledgeOnly) {
+    return "KNOWLEDGE ACCURACY: Prefer facts from Verified Workspace Knowledge & Live Updates. Never invent prices or unverified commitments.";
+  }
+  return [
+    "STRICT KNOWLEDGE-ONLY RULE (NON-NEGOTIABLE):",
+    "- Answer ONLY from the Verified Workspace Knowledge, Active Catalog/Services, Delivery Fees, Calendar Schedule, Profile Info, and Live Owner Context Notes provided above.",
+    "- NEVER guess, assume, or invent unverified facts: opening hours, Sunday availability, payment methods (Flouci, D17, card, cheque, installments), insurance/CNAM coverage, materials/specs, equipment/gear, return/refund windows, parking, physical showroom, international shipping, or unoffered services.",
+    "- If the sender asks a factual/policy/capability question whose answer is NOT explicitly stated in Verified Workspace Knowledge, do NOT make up an answer: warmly and briefly tell them you don't want to give wrong info and will confirm with the owner and get back to them.",
+  ].join("\n");
 }
 
 const LANG_SHORT_LABELS: Record<BuyerLanguage, string> = {

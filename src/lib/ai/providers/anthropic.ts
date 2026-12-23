@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { ContentBlockParam, ImageBlockParam, TextBlockParam } from "@anthropic-ai/sdk/resources/messages/messages";
 import { getServerEnv, requireEnv } from "@/lib/env";
+import { recordTracedTokenUsage } from "../trace";
 
 let cached: Anthropic | null = null;
 
@@ -70,6 +71,12 @@ export async function anthropicGenerateJson(req: {
       format: { type: "json_schema", schema: req.jsonSchema },
     },
   });
+  if (message.usage) {
+    recordTracedTokenUsage({
+      inputTokens: message.usage.input_tokens ?? 0,
+      outputTokens: message.usage.output_tokens ?? 0,
+    });
+  }
   return extractText(message.content as Array<{ type: string; text?: string }>);
 }
 
@@ -91,5 +98,11 @@ export async function anthropicGenerateText(req: {
     },
     req.signal ? { signal: req.signal } : undefined,
   );
+  if (message.usage) {
+    recordTracedTokenUsage({
+      inputTokens: message.usage.input_tokens ?? 0,
+      outputTokens: message.usage.output_tokens ?? 0,
+    });
+  }
   return extractText(message.content as Array<{ type: string; text?: string }>);
 }

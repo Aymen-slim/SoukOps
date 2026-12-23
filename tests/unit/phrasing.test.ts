@@ -14,6 +14,23 @@ const FACTS: NegotiationFacts = {
 };
 
 describe("negotiation phrasing (Spark words, code decides)", () => {
+  it("never tells a shopper the last sold-out item can be ordered", async () => {
+    sparkTextMock.mockResolvedValue("Ey, fama taille M!");
+    const result = await phraseSellerReply({
+      situation:"stock_answer", buyerText:"Fama M?", stock:0, size:"M",
+      productName:"Sweat", nextAction:"need_name", fallbackText:"Taille M kemlet.",
+    });
+    expect(result.text).toBe("Taille M kemlet.");
+  });
+  it.each(["T7eb t3addi commande?", "Chnowa esmek?", "تحب تعدي كومند؟", "Votre numéro ?", "Can I get your phone?"])(
+    "removes unsolicited checkout after a price question (%s)", async pitch => {
+      sparkTextMock.mockResolvedValue("B 110DT. " + pitch);
+      const result = await phraseSellerReply({
+        situation:"price_answer", buyerText:"B9addech?", priceMillimes:110000,
+        productName:"Sweat", nextAction:"need_name", fallbackText:"B 110DT.",
+      });
+      expect(result).toMatchObject({text:"B 110DT.",source:"template"});
+    });
   it("uses Spark text when it states the offer and invents nothing", async () => {
     sparkTextMock.mockResolvedValue("El soum el jdid howa 102,500 DT, ysa3dek nkammlou bih?");
     const res = await phraseNegotiationReply(FACTS);

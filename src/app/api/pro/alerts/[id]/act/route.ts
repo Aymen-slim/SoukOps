@@ -53,7 +53,8 @@ export async function POST(
       return NextResponse.json({ error: "No reply text or draft_reply available to send" }, { status: 400 });
     }
     if (conversationId) {
-      await channelAdapter.sendText(conversationId, textToSend.trim());
+      const result = await channelAdapter.sendText(conversationId, textToSend.trim(), { staffMerchantId: merchant.id });
+      if (!result.ok) return NextResponse.json(result, { status: 502 });
       sentMessage = true;
       await logEvent(conversationId, "pro.alert.approved_send", { alertId: id });
     }

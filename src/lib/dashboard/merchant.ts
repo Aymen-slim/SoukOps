@@ -19,7 +19,15 @@ export interface DemoMerchant {
   workspace_mode: WorkspaceMode;
   pro_category: ProCategory | null;
   is_sandbox: boolean;
+  is_admin: boolean;
+  account_status: "active" | "suspended";
+  ai_suspended: boolean;
+  suspended_at: string | null;
+  suspended_reason: string | null;
 }
+
+export const ADMIN_COLUMNS =
+  "id, name, slug, payment_link, free_delivery_threshold_millimes, courier_mode, reply_language, ai_instructions, business_type, business_description, workspace_mode, pro_category, is_sandbox, is_admin, account_status, ai_suspended, suspended_at, suspended_reason";
 
 export const SHOP_COLUMNS =
   "id, name, slug, payment_link, free_delivery_threshold_millimes, courier_mode, reply_language, ai_instructions, business_type, business_description, workspace_mode, pro_category, is_sandbox";
@@ -45,14 +53,19 @@ export function mapMerchant(row: Record<string, unknown>): DemoMerchant {
     workspace_mode: isWorkspaceMode(row.workspace_mode) ? row.workspace_mode : "ecommerce",
     pro_category: isProCategory(row.pro_category) ? row.pro_category : null,
     is_sandbox: Boolean(row.is_sandbox),
+    is_admin: Boolean(row.is_admin),
+    account_status: row.account_status === "suspended" ? "suspended" : "active",
+    ai_suspended: Boolean(row.ai_suspended),
+    suspended_at: typeof row.suspended_at === "string" ? row.suspended_at : null,
+    suspended_reason: typeof row.suspended_reason === "string" ? row.suspended_reason : null,
   };
 }
 
-/** Selects one merchant row with fallback across schema migration levels (0007 -> 0006 -> 0001). */
+/** Selects one merchant row with fallback across schema migration levels (0014 -> 0007 -> 0006 -> 0001). */
 export async function selectMerchantRow(
   build: (columns: string) => PromiseLike<{ data: unknown; error: { message: string } | null }>,
 ): Promise<DemoMerchant | null> {
-  for (const cols of [SHOP_COLUMNS, PRE_PRO_COLUMNS, LEGACY_COLUMNS]) {
+  for (const cols of [ADMIN_COLUMNS, SHOP_COLUMNS, PRE_PRO_COLUMNS, LEGACY_COLUMNS]) {
     const res = await build(cols);
     if (!res.error && res.data) return mapMerchant(res.data as Record<string, unknown>);
     if (!res.error) return null;
@@ -84,41 +97,19 @@ function safeId(value: string): boolean {
 async function shopByColumn(supabase: Admin, column: string, value: string): Promise<DemoMerchant | null> {
   if (!safeId(value)) return null;
   return selectMerchantRow((cols) =>
-    supabase.from("merchants").select(cols).eq(column, value).limit(1).maybeSingle(),
+    supabase.from("merchants").select(cols).eq(column, value).eq("is_sandbox", false).maybeSingle(),
   );
 }
 
 export async function merchantForWhatsAppPhone(supabase: Admin, phoneNumberId: string | null): Promise<DemoMerchant | null> {
-  if (phoneNumberId) {
-    const match = await shopByColumn(supabase, "whatsapp_phone_number_id", phoneNumberId);
-    if (match) return match;
-  }
-  return getDemoMerchant(supabase);
+  if (!phoneNumberId || !safeId(phoneNumberId)) return null;
+  const { data, error } = await supabase.from("merchants").select(ADMIN_COLUMNS)
+    .eq("whatsapp_phone_number_id", phoneNumberId).eq("is_sandbox", false).maybeSingle();
+  if (error) throw new Error("Could not verify WhatsApp destination");
+  return data ? mapMerchant(data) : null;
 }
 
-export async function merchantForFacebookPage(supabase: Admin, pageId: string | null): Promise<DemoMerchant | null> {
-  if (pageId) {
-    const messenger = await shopByColumn(supabase, "messenger_page_id", pageId);
-    if (messenger) return messenger;
-    const instagramPage = await shopByColumn(supabase, "instagram_page_id", pageId);
-    if (instagramPage) return instagramPage;
-    const instagram = await shopByColumn(supabase, "instagram_business_id", pageId);
-    if (instagram) return instagram;
-  }
-  return getDemoMerchant(supabase);
-}
-
-export function whatsAppPhoneNumberId(payload: unknown): string | null {
-  if (!payload || typeof payload !== "object") return null;
-  const entries = (payload as { entry?: unknown }).entry;
-  if (!Array.isArray(entries)) return null;
-  for (const entry of entries) {
-    const changes = (entry as { changes?: unknown }).changes;
-    if (!Array.isArray(changes)) continue;
-    for (const change of changes) {
-      const id = (change as { value?: { metadata?: { phone_number_id?: unknown } } }).value?.metadata?.phone_number_id;
-      if (typeof id === "string" && id) return id;
-    }
-  }
-  return null;
+export async function merchantForFacebookPage(supabase: Admin, pageId: string | null, platform: "instagram" | "messenger"): Promise<DemoMerchant | null> {
+  if (!pageId) return null;
+  return shopByColumn(supabase, platform === "instagram" ? "instagram_business_id" : "messenger_page_id", pageId);
 }

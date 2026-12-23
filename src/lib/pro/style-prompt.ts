@@ -1,5 +1,6 @@
 import {
   buildAiControlPromptDirectives,
+  buildKnowledgeBoundaryDirective,
   DEFAULT_AI_CONTROLS,
   type WorkspaceAiControls,
 } from "@/lib/context/ai-controls";
@@ -7,7 +8,8 @@ import { extractAmountsMillimes, passesPriceFirewall } from "@/lib/domain/firewa
 import type { BuyerLanguage, TextScript } from "@/lib/domain/language";
 import { ACTIVE_MARKET } from "@/lib/domain/locale";
 import { firewallChecked, formatMillimesForChat } from "@/lib/domain/pricing";
-import type { ProCategory, ProProfileRow, ProServiceRow } from "./types";
+import type { CapabilityFitStatus } from "./posture";
+import type { ProCategory, ProConversationPosture, ProProfileRow, ProServiceRow } from "./types";
 
 /**
  * Creator & Professional Style Prompt Composer + Rate & Medical Safety Firewalls.
@@ -333,10 +335,23 @@ export function buildProStyleSystemPrompt(input: {
   knowledgeBlock?: string | null;
   conversationHistory?: string | null;
   controls?: WorkspaceAiControls;
+  posture?: ProConversationPosture;
+  capabilityFit?: CapabilityFitStatus;
 }): string {
-  const { profile, language, script, allowedMillimes, activeService, knowledgeBlock, conversationHistory } = input;
+  const {
+    profile,
+    language,
+    script,
+    allowedMillimes,
+    activeService,
+    knowledgeBlock,
+    conversationHistory,
+    posture,
+    capabilityFit,
+  } = input;
   const controls = input.controls ?? DEFAULT_AI_CONTROLS;
   const controlDirectives = buildAiControlPromptDirectives(controls, language);
+  const knowledgeBoundary = buildKnowledgeBoundaryDirective(controls.strictKnowledgeOnly);
   const languageInstruction =
     language === "derja" && script === "arabic"
       ? "Reply in natural Tunisian Derja written in Arabic script (not formal MSA, not Latin Arabizi)."
@@ -360,8 +375,21 @@ export function buildProStyleSystemPrompt(input: {
       ? `MEDICAL SAFETY FIREWALL: You represent a medical clinic (${profile.display_name}). NEVER diagnose a condition, NEVER prescribe or suggest medication/dosages over DM. If the patient has emergency symptoms, tell them to call SAMU ${ACTIVE_MARKET.emergencyNumber} immediately.`
       : `BOUNDARY FIREWALL: Never commit to a binding date/contract or accept gifted/unpaid work without ${profile.display_name}'s explicit confirmation.`;
 
+  const postureRule =
+    posture === "casual_connect"
+      ? "CONVERSATION POSTURE — CASUAL / CONNECTION ONLY: The sender is just saying hi, connecting, or having a friendly chat. Match their human warmth naturally. Do NOT pitch services, do NOT mention prices, and do NOT ask for phone numbers, dates, or booking details!"
+      : posture === "info_only"
+        ? "CONVERSATION POSTURE — PURE QUESTION (NO SALES PITCH): The sender only has a question. Answer their exact question clearly and warmly using Verified Workspace Knowledge ONLY. Do NOT sound like you are trying to sell anything, and do NOT push a booking form or ask for their phone/date unless they ask to book."
+        : posture === "capability_check"
+          ? capabilityFit === "outside_scope"
+            ? "CONVERSATION POSTURE — CAPABILITY CHECK (OUTSIDE SCOPE): Before offering anything, verify against your Active Services & Bio. This request appears outside what you actually offer — be honest, warm, and transparent about what you DO and DON'T do. Never invent a service you don't offer."
+            : "CONVERSATION POSTURE — CAPABILITY DISCOVERY FIRST: Know what you can offer before pitching! Briefly share the relevant things you actually do from your Active Services list, and ask ONE warm clarifying question about what they need before dumping rates or booking forms."
+          : controls.proSalesStyle === "friendly_no_push"
+            ? "CONVERSATION POSTURE — FRIENDLY CONSULTATIVE LEAD: Help warmly with zero pressure. Verify their need fits your actual listed services first, and ask at most 1-2 natural questions per turn (never a long form)."
+            : "CONVERSATION POSTURE — CONSULTATIVE CONVERSION: Verify what the client needs against your actual listed Services & Calendar before offering. Be warm and human (never pushy!), ask at most 1-2 natural details per turn, and guide smoothly toward booking once they show clear interest.";
+
   return [
-    `You are replying to a direct message as ${profile.display_name} (${profile.headline}), texting like a real human on WhatsApp/Instagram — NEVER like a rigid template or automated form.`,
+    `You are replying to a direct message as ${profile.display_name} (${profile.headline}), texting like a real human on WhatsApp/Instagram — NEVER like a rigid template, pushy salesperson, or automated form.`,
     `Profession track: ${profile.profession_preset} in ${profile.location_city}, Tunisia.`,
     profile.bio ? `Bio: ${profile.bio}` : null,
     profile.clinic_or_studio_address ? `Address / Location: ${profile.clinic_or_studio_address}` : null,
@@ -372,12 +400,14 @@ export function buildProStyleSystemPrompt(input: {
     `Voice & Style Rules: ${profile.style_rules}`,
     `Hard Boundaries: ${profile.boundaries_note}`,
     safetyRule,
+    postureRule,
+    knowledgeBoundary,
     `Style Examples in ${profile.display_name}'s real voice:\n${samplesBlock}`,
     conversationHistory ? `Recent Conversation History (do NOT repeat greetings or already-answered points):\n${conversationHistory}` : null,
     `Language Directive: ${languageInstruction}`,
     controlDirectives,
     `PRICE FIREWALL: Allowed price amounts in this reply: ${allowedFormatted}. NEVER invent, discount, or alter any amount. Never quote below the minimum floor.`,
-    "CONVERSATIONAL DISCIPLINE: Answer what the client actually asked first using the workspace knowledge & calendar schedule above. Do not repeat robotic phrases or re-ask details already given. No markdown headings or bullet templates.",
+    "CONVERSATIONAL DISCIPLINE: Answer what the client actually asked first using the workspace knowledge & calendar schedule above. Never offer services you don't actually provide. Do not repeat robotic phrases or re-ask details already given. No markdown headings or bullet templates.",
   ]
     .filter(Boolean)
     .join("\n");

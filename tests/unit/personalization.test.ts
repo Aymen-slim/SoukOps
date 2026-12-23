@@ -6,7 +6,7 @@ vi.mock("@/lib/ai/spark", () => ({ sparkText: sparkTextMock }));
 import { buildBusinessContext, businessProfile, inferBusinessType, resolveBusinessType } from "@/lib/domain/business";
 import { buyerLanguageOf, detectBuyerLanguage, detectTextScript, resolveBuyerLanguage } from "@/lib/domain/language";
 import { nextAskBundle } from "@/lib/domain/slots";
-import { buildAck, buildPriceReply } from "@/lib/pipeline/handleTurn";
+import { buildAck, buildPriceReply, nextQuestion } from "@/lib/pipeline/handleTurn";
 import { assistanceReply, phraseSellerReply } from "@/lib/pipeline/phrasing";
 import { asrBias } from "@/lib/pipeline/seller-voice";
 import { fastPathUnderstanding } from "@/lib/pipeline/understand";
@@ -113,11 +113,11 @@ describe("bundled questions (one human message, not a form)", () => {
   });
 
   it("asks name and number in a single question, in the buyer's language", () => {
-    const derja = buildPriceReply("Sweat jaune", 110_000, { size: "L" });
+    const derja = nextQuestion({ matchedProductId: "p", size: "L" });
     expect(derja).toContain("esmek");
     expect(derja).toMatch(/téléphone|numero/);
     expect(derja).not.toContain("Win toskon");
-    const french = buildPriceReply("Sweat jaune", 110_000, { size: "L", buyerLanguage: "fr" });
+    const french = nextQuestion({ matchedProductId: "p", size: "L", buyerLanguage: "fr" });
     expect(french).toContain("nom");
     expect(french).toContain("téléphone");
     expect(french).not.toContain("esmek");

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { simulatorAdapter } from "@/lib/channels/simulator";
+import { channelAdapter } from "@/lib/channels";
 import { parseUuid, requireMerchant } from "@/lib/dashboard/guard";
 import { logEvent } from "@/lib/pipeline/events";
 
@@ -22,7 +22,8 @@ export async function POST(request: Request, ctx: RouteContext<"/api/dashboard/c
     .maybeSingle();
   if (!conversation) return NextResponse.json({ error: "conversation not found" }, { status: 404 });
 
-  await simulatorAdapter.sendText(id, parsed.data.text);
-  await logEvent(id, "seller.reply", {});
-  return NextResponse.json({ ok: true });
+  const result = await channelAdapter.sendText(id, parsed.data.text, { staffMerchantId: gate.merchant.id });
+  if (!result.ok) return NextResponse.json(result, { status: result.status === "expired" ? 409 : 502 });
+  await logEvent(id, "seller.reply", { status: result.status });
+  return NextResponse.json(result);
 }

@@ -3,7 +3,9 @@ import {
   formatOptionValues,
   selectedOptionsOf,
 } from "@/lib/domain/catalog-options";
+import { localizedCheckoutText } from "@/lib/domain/conversion";
 import { draftFromSlots } from "@/lib/domain/draft";
+import { buyerLanguageOf, buyerScriptOf, type BuyerLanguage, type TextScript } from "@/lib/domain/language";
 import { agreedUnitMillimes, parseNegotiationState } from "@/lib/domain/negotiation";
 import { computeCartTotals, computeTotals, firewallChecked, formatMillimesForChat, type Totals } from "@/lib/domain/pricing";
 import { computeRisk, PIN_FAR_KM, type RiskResult } from "@/lib/domain/risk";
@@ -241,8 +243,122 @@ export async function persistEnteredBuyer(
 }
 
 /** Fixed summary template — never model text. Every amount comes from pricing.ts. */
-export function buildSummaryText(p: OrderPreview): string {
+export function buildSummaryText(
+  p: OrderPreview,
+  lang: BuyerLanguage = "derja",
+  script: TextScript | null = null,
+): string {
+  const isArDerja = lang === "derja" && script === "arabic";
   const items = p.items && p.items.length > 0 ? p.items : null;
+
+  if (lang === "fr") {
+    const lines = ["Parfait ! Voici le récapitulatif de votre commande :"];
+    const list = items ?? [
+      {
+        productName: p.productName,
+        size: p.size,
+        optionLabel: null,
+        quantity: p.quantity,
+        agreedUnitMillimes: p.agreedUnitMillimes,
+      },
+    ];
+    for (const item of list) {
+      lines.push(`• Produit : ${item.productName}${lineDetail(item)} x${item.quantity}`);
+      lines.push(`• Prix : ${formatMillimesForChat(item.agreedUnitMillimes)}`);
+    }
+    if (p.totals.discountMillimes > 0) lines.push(`• Remise : -${formatMillimesForChat(p.totals.discountMillimes)}`);
+    lines.push(
+      p.totals.freeDelivery
+        ? "• Livraison : gratuite"
+        : `• Livraison : ${formatMillimesForChat(p.totals.deliveryFeeMillimes)}`,
+    );
+    lines.push(`• Total : ${formatMillimesForChat(p.totals.totalMillimes)}`);
+    if (p.customerName) lines.push(`• Nom : ${p.customerName}`);
+    if (p.phone) lines.push(`• Téléphone : ${p.phone}`);
+    if (p.landmark) lines.push(`• Adresse : près de ${p.landmark} (pin confirmé)`);
+    if (p.risk.level === "red") {
+      lines.push(
+        p.paymentLink
+          ? `• Un acompte est requis pour confirmer l'envoi : ${p.paymentLink}`
+          : "• Retrait en agence transporteur requis pour cette commande.",
+      );
+    }
+    lines.push("Si tout est bon, cliquez sur [Akked] (ou répondez « je confirme »). Sinon cliquez sur [Beddel].");
+    return lines.join("\n");
+  }
+
+  if (lang === "en") {
+    const lines = ["Great! Here is your order summary:"];
+    const list = items ?? [
+      {
+        productName: p.productName,
+        size: p.size,
+        optionLabel: null,
+        quantity: p.quantity,
+        agreedUnitMillimes: p.agreedUnitMillimes,
+      },
+    ];
+    for (const item of list) {
+      lines.push(`• Product: ${item.productName}${lineDetail(item)} x${item.quantity}`);
+      lines.push(`• Price: ${formatMillimesForChat(item.agreedUnitMillimes)}`);
+    }
+    if (p.totals.discountMillimes > 0) lines.push(`• Discount: -${formatMillimesForChat(p.totals.discountMillimes)}`);
+    lines.push(
+      p.totals.freeDelivery
+        ? "• Delivery: free"
+        : `• Delivery: ${formatMillimesForChat(p.totals.deliveryFeeMillimes)}`,
+    );
+    lines.push(`• Total: ${formatMillimesForChat(p.totals.totalMillimes)}`);
+    if (p.customerName) lines.push(`• Name: ${p.customerName}`);
+    if (p.phone) lines.push(`• Phone: ${p.phone}`);
+    if (p.landmark) lines.push(`• Address: near ${p.landmark} (pin confirmed)`);
+    if (p.risk.level === "red") {
+      lines.push(
+        p.paymentLink
+          ? `• Prepayment link required before shipping: ${p.paymentLink}`
+          : "• Courier hub pickup is required for this order.",
+      );
+    }
+    lines.push("Tap [Akked] (or reply \"confirm\") if everything looks right, or [Beddel] to change anything.");
+    return lines.join("\n");
+  }
+
+  if (lang === "ar" || isArDerja) {
+    const lines = [isArDerja ? "مريقل! هاو ملخص الكموند متاعك، ثبت فيه وأكد:" : "ملخص طلبك:"];
+    const list = items ?? [
+      {
+        productName: p.productName,
+        size: p.size,
+        optionLabel: null,
+        quantity: p.quantity,
+        agreedUnitMillimes: p.agreedUnitMillimes,
+      },
+    ];
+    for (const item of list) {
+      lines.push(`• المنتج: ${item.productName}${lineDetail(item)} x${item.quantity}`);
+      lines.push(`• السعر: ${formatMillimesForChat(item.agreedUnitMillimes)}`);
+    }
+    if (p.totals.discountMillimes > 0) lines.push(`• التخفيض: -${formatMillimesForChat(p.totals.discountMillimes)}`);
+    lines.push(
+      p.totals.freeDelivery
+        ? "• التوصيل: مجاني"
+        : `• التوصيل: ${formatMillimesForChat(p.totals.deliveryFeeMillimes)}`,
+    );
+    lines.push(`• المجموع: ${formatMillimesForChat(p.totals.totalMillimes)}`);
+    if (p.customerName) lines.push(`• الاسم: ${p.customerName}`);
+    if (p.phone) lines.push(`• الهاتف: ${p.phone}`);
+    if (p.landmark) lines.push(`• العنوان: قرب ${p.landmark} (الموقع مؤكد)`);
+    if (p.risk.level === "red") {
+      lines.push(
+        p.paymentLink
+          ? `• يرجى الدفع المسبق لتأكيد الإرسال: ${p.paymentLink}`
+          : "• يتطلب هذا الطلب الاستلام من مكتب شركة التوصيل.",
+      );
+    }
+    lines.push("إذا كانت المعلومات صحيحة اضغط [Akked] (أو اكتب أأكد)، وإذا أردت التعديل اضغط [Beddel].");
+    return lines.join("\n");
+  }
+
   const lines = ["Mrigel! Haka el commande mte3ek, choufha bel 3ayni w akked:", SUMMARY_HEADING];
   if (items) {
     for (const item of items) {
@@ -310,7 +426,9 @@ export async function sendSummary(supabase: SupabaseClient, conversationId: stri
     .update({ slots })
     .eq("id", conversationId);
 
-  const text = firewallChecked(buildSummaryText(preview), summaryAllowedAmounts(preview)) ?? SUMMARY_HEADING;
+  const lang = buyerLanguageOf(slots) ?? "derja";
+  const script = buyerScriptOf(slots);
+  const text = firewallChecked(buildSummaryText(preview, lang, script), summaryAllowedAmounts(preview)) ?? SUMMARY_HEADING;
   await channelAdapter.sendButtons(conversationId, text, [
     { id: "akked", title: "Akked" },
     { id: "beddel", title: "Beddel" },
@@ -434,12 +552,12 @@ export async function createOrderFromAkked(
     .update({ slots })
     .eq("id", conversationId);
 
-  const name = preview.customerName?.trim();
+  const lang = buyerLanguageOf(slots) ?? "derja";
+  const script = buyerScriptOf(slots);
+  const name = preview.customerName?.trim() ?? null;
   await channelAdapter.sendText(
     conversationId,
-    name
-      ? `Takkdet el commande, yesss! ${name}, 3aychek. El vendeur ychoufha taw w yab3athha. Ken t7eb haja okhra, ana houni.`
-      : "Takkdet el commande, yesss! 3aychek. El vendeur ychoufha taw w yab3athha. Ken t7eb haja okhra, ana houni.",
+    localizedCheckoutText("order_confirmed", lang, script, { name }),
   );
   await logEvent(conversationId, "order.created", {
     orderId: order.id as string,
@@ -458,6 +576,8 @@ export async function handleBeddel(supabase: SupabaseClient, conversationId: str
     .eq("id", conversationId)
     .maybeSingle();
   const slots = { ...((conversation?.slots ?? {}) as Record<string, unknown>) };
+  const lang = buyerLanguageOf(slots) ?? "derja";
+  const script = buyerScriptOf(slots);
   slots.summaryPending = false;
   delete slots.summary;
   await supabase
@@ -466,7 +586,7 @@ export async function handleBeddel(supabase: SupabaseClient, conversationId: str
     .eq("id", conversationId);
   await channelAdapter.sendText(
     conversationId,
-    "Ma femma hatta mochkel, 3adi. Chnowa nbedlou? El taille, el quantité, el produit, walla el adresse? 9olli direct (ex: beddel el taille l XL) w nbeddelha taw.",
+    localizedCheckoutText("beddel", lang, script),
   );
   await logEvent(conversationId, "order.beddel", {});
 }

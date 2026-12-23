@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  classifyGooglePlacePrecision,
   dedupeLandmarkCandidates,
   haversineKm,
   isAmbiguousPair,
@@ -188,5 +189,155 @@ describe("landmarks domain core", () => {
     expect(isAmbiguousPair(top, landmark({ id: "n1", lat: 36.9, lng: 10.3, score: 0.89, source: "neighborhood" }))).toBe(false);
     expect(isAmbiguousPair(top, undefined)).toBe(false);
     expect(isAmbiguousPair(top, top)).toBe(false);
+  });
+
+  it("matches Tunisian Arabizi typos fuzzily (cosmito <-> Cosmitto Coffee)", () => {
+    const parsed = parseGooglePlacesResponse(
+      {
+        places: [
+          {
+            id: "cosmitto-ennasr",
+            displayName: { text: "Cosmitto Coffee" },
+            formattedAddress: "Avenue Hédi Nouira, Ennasr 2, Ariana, Tunisie",
+            location: { latitude: 36.8622, longitude: 10.1618 },
+            primaryType: "cafe",
+            types: ["cafe", "point_of_interest", "establishment"],
+          },
+        ],
+      },
+      { governorate: "Ariana", delegation: "Ennasr" },
+      { anchor: { lat: 36.8617, lng: 10.1604 }, query: "Café Cosmito" },
+    );
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].id).toBe("google-cosmitto-ennasr");
+    expect(parsed[0].precision).toBe("exact_poi");
+    expect(parsed[0].placeId).toBe("cosmitto-ennasr");
+  });
+
+  it("keeps valid cross-script Arabic queries matched to French Google business names", () => {
+    const parsed = parseGooglePlacesResponse(
+      {
+        places: [
+          {
+            id: "cosmitto-ar",
+            displayName: { text: "Cosmitto Coffee" },
+            formattedAddress: "Ennasr 2, Ariana, Tunisie",
+            location: { latitude: 36.8622, longitude: 10.1618 },
+            primaryType: "cafe",
+          },
+        ],
+      },
+      { governorate: "Ariana", delegation: "Ennasr" },
+      { anchor: { lat: 36.8617, lng: 10.1604 }, query: "قهوة كوسميتو" },
+    );
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].name).toBe("Cosmitto Coffee");
+  });
+
+  it("ranks an exact suburb match above a weak closer hit near the city centroid", () => {
+    const parsed = parseGooglePlacesResponse(
+      {
+        places: [
+          {
+            id: "exact-marsa",
+            displayName: { text: "Café Journal" },
+            formattedAddress: "La Marsa, Tunis, Tunisie",
+            location: { latitude: 36.8782, longitude: 10.3247 },
+            primaryType: "cafe",
+            types: ["cafe", "point_of_interest"],
+          },
+          {
+            id: "weak-center",
+            displayName: { text: "Journal Express" },
+            formattedAddress: "Centre Ville, Tunis, Tunisie",
+            location: { latitude: 36.807, longitude: 10.182 },
+            primaryType: "store",
+            types: ["store", "point_of_interest"],
+          },
+        ],
+      },
+      { governorate: "Tunis", delegation: null },
+      { anchor: { lat: 36.8065, lng: 10.1815 }, query: "Café Journal" },
+    );
+    expect(parsed[0].id).toBe("google-exact-marsa");
+  });
+
+  it("classifies Google place types into exact_poi, street, neighborhood, and city", () => {
+    expect(classifyGooglePlacePrecision(["cafe", "point_of_interest"], "cafe")).toBe("exact_poi");
+    expect(classifyGooglePlacePrecision(["route"], "route")).toBe("street");
+    expect(classifyGooglePlacePrecision(["sublocality", "political"], "sublocality")).toBe("neighborhood");
+    expect(classifyGooglePlacePrecision(["locality", "political"], "locality")).toBe("city");
+    expect(classifyGooglePlacePrecision(["administrative_area_level_1", "political"])).toBe("city");
+  });
+
+  it("prefers the branch in the buyer's explicit delegation over another suburb branch", () => {
+    const parsed = parseGooglePlacesResponse(
+      {
+        places: [
+          {
+            id: "cosmitto-lac",
+            displayName: { text: "Cosmitto Coffee LAC I" },
+            formattedAddress: "Les Berges du Lac 1, Tunis, Tunisie",
+            location: { latitude: 36.8328, longitude: 10.2363 },
+            primaryType: "cafe",
+          },
+          {
+            id: "cosmitto-ennasr",
+            displayName: { text: "Cosmitto Coffee Ennasr" },
+            formattedAddress: "Avenue Hédi Nouira, Ennasr 2, Ariana, Tunisie",
+            location: { latitude: 36.8622, longitude: 10.1618 },
+            primaryType: "cafe",
+          },
+        ],
+      },
+      { governorate: "Ariana", delegation: "Ennasr" },
+      { anchor: { lat: 36.8617, lng: 10.1604 }, query: "Café Cosmito" },
+    );
+    expect(parsed[0].id).toBe("google-cosmitto-ennasr");
+  });
+
+  it("drops unrelated buildings that only share the delegation name when the place name doesn't match", () => {
+    const parsed = parseGooglePlacesResponse(
+      {
+        places: [
+          {
+            id: "random-office",
+            displayName: { text: "Maison des Services Administratifs Ennasr" },
+            formattedAddress: "Ennasr 2, Ariana, Tunisie",
+            location: { latitude: 36.8607, longitude: 10.161 },
+            primaryType: "local_government_office",
+          },
+        ],
+      },
+      { governorate: "Ariana", delegation: "Ennasr" },
+      { anchor: { lat: 36.8617, lng: 10.1604 }, query: "7anout khali zzzqwxv Ennasr" },
+    );
+    expect(parsed).toEqual([]);
+  });
+
+  it("ignores bare zone digits (like '2' in 'Ennasr 2') in the place-name gate", () => {
+    const parsed = parseGooglePlacesResponse(
+      {
+        places: [
+          {
+            id: "secrito-ennasr2",
+            displayName: { text: "Secrito" },
+            formattedAddress: "Ennasr 2, Ariana, Tunisie",
+            location: { latitude: 36.8623, longitude: 10.1694 },
+            primaryType: "cafe",
+          },
+          {
+            id: "cosmitto-ennasr2",
+            displayName: { text: "Cosmitto Coffee" },
+            formattedAddress: "Avenue Hédi Nouira, Ennasr 2, Ariana, Tunisie",
+            location: { latitude: 36.8622, longitude: 10.1618 },
+            primaryType: "cafe",
+          },
+        ],
+      },
+      { governorate: "Ariana", delegation: "Ennasr" },
+      { anchor: { lat: 36.8617, lng: 10.1604 }, query: "Café Cosmito Ennasr 2" },
+    );
+    expect(parsed.map((c) => c.id)).toEqual(["google-cosmitto-ennasr2"]);
   });
 });

@@ -288,8 +288,8 @@ function createMockSupabase(state: MockDbState) {
 beforeEach(() => {
   sparkJsonMock.mockReset();
   sparkTextMock.mockReset();
-  sendTextMock.mockReset().mockResolvedValue(undefined);
-  sendPinLinkMock.mockReset().mockResolvedValue(undefined);
+  sendTextMock.mockReset().mockResolvedValue({ ok: true, status: "simulated" });
+  sendPinLinkMock.mockReset().mockResolvedValue({ ok: true, status: "simulated" });
   createAdminClientMock.mockReset();
 });
 
@@ -767,7 +767,7 @@ describe("Phase 3 — Creator Brand-Deal Rate Protection in Derja & French", () 
     ).resolves.toBeDefined();
   });
 
-  it("verifies all 4 presets' service templates and thousands-separated LLM replies pass the Pro Rate Firewall", async () => {
+  it("verifies all presets' service templates and thousands-separated LLM replies pass the Pro Rate Firewall", async () => {
     for (const category of PRO_CATEGORIES) {
       const profile = buildSeededProfile(category);
       const services = buildSeededServices(category);
@@ -814,6 +814,6 @@ describe("Phase 3 — Creator Brand-Deal Rate Protection in Derja & French", () 
     expect(extractProClientName("Bonjour, je suis Amine Khelil pour un tournage")).toBe("Amine Khelil");
     expect(parseProBudgetMillimes("budget 1,200 DT")).toBe(1_200_000);
     expect(parseProBudgetMillimes("malyoun w nos")).toBe(1_500_000);
-    expect(Object.keys(PRO_PRESETS)).toHaveLength(4);
+    expect(Object.keys(PRO_PRESETS).sort()).toEqual([...PRO_CATEGORIES].sort());
   });
 });

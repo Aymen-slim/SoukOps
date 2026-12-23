@@ -75,7 +75,8 @@ export async function POST(
 
   let dmSent = false;
   if (conversationId && parsed.data.sendViaDm) {
-    await channelAdapter.sendText(conversationId, finalPitch.trim());
+    const result = await channelAdapter.sendText(conversationId, finalPitch.trim(), { staffMerchantId: merchant.id });
+    if (!result.ok) return NextResponse.json(result, { status: 502 });
     dmSent = true;
   }
 

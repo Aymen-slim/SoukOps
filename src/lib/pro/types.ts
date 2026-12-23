@@ -1,7 +1,7 @@
 export const WORKSPACE_MODES = ["ecommerce", "pro"] as const;
 export type WorkspaceMode = (typeof WORKSPACE_MODES)[number];
 
-export const PRO_CATEGORIES = ["doctor", "cameraman", "creator", "custom"] as const;
+export const PRO_CATEGORIES = ["doctor", "real_estate", "cameraman", "creator", "custom"] as const;
 export type ProCategory = (typeof PRO_CATEGORIES)[number];
 
 export function isWorkspaceMode(value: unknown): value is WorkspaceMode {
@@ -9,7 +9,7 @@ export function isWorkspaceMode(value: unknown): value is WorkspaceMode {
 }
 
 export function isProCategory(value: unknown): value is ProCategory {
-  return value === "doctor" || value === "cameraman" || value === "creator" || value === "custom";
+  return value === "real_estate" || value === "doctor" || value === "cameraman" || value === "creator" || value === "custom";
 }
 
 export interface ProStyleSample {
@@ -71,5 +71,15 @@ export type AlertCategory =
   | "vip_quote"
   | "custom_request"
   | "angry_client"
-  | "deadline";
+  | "deadline"
+  | "knowledge_gap"
+  | "hot_lead";
 export type AlertStatus = "unread" | "acknowledged" | "acted" | "dismissed";
+
+export type ProConversationPosture =
+  | "casual_connect"
+  | "info_only"
+  | "capability_check"
+  | "active_lead";
+
+export type ProLeadStage = "casual" | "curious" | "qualified" | "hot" | "booked";

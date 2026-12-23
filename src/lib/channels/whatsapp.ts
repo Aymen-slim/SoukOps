@@ -2,19 +2,10 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { getServerEnv } from "@/lib/env";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { insertOut } from "./simulator";
+import { checkReplyWindow, DeliveryError, GRAPH_BASE, postMessage, recordAccepted } from "./delivery";
 import type { ChannelAdapter, ChannelButton } from "./types";
 
-/**
- * WhatsApp Cloud API channel (stretch). The seller links his own number in
- * Settings > Link WhatsApp: credentials live on the merchant row (migration
- * 0002, secret key only, never sent back to the browser) with env fallback.
- * Outbound mirrors every send into `messages` (dashboard stays complete),
- * then posts to the Graph API. Graph failures are logged, never thrown —
- * a dead token must not kill the turn pipeline.
- */
-
-const GRAPH_BASE = "https://graph.facebook.com/v21.0";
+// Customer replies use only the account linked to this workspace.
 
 export interface WhatsAppConfig {
   phoneNumberId: string;
@@ -61,7 +52,9 @@ export async function resolveWhatsAppConfig(supabase: Admin, merchantId: string)
 // ---------------------------------------------------------------- pure bits
 
 export interface InboundWhatsAppMessage {
+  phoneNumberId: string | null;
   externalId: string;
+  providerTimestamp?: string;
   waId: string;
   profileName: string | null;
   kind: "text" | "button" | "location" | "image" | "audio";
@@ -71,8 +64,9 @@ export interface InboundWhatsAppMessage {
 
 const webhookMessageSchema = z
   .object({
-    from: z.string(),
-    id: z.string(),
+    from: z.string().regex(/^\d{6,15}$/),
+    id: z.string().min(1).max(512),
+    timestamp: z.string().regex(/^\d{9,10}$/).optional(),
     type: z.string(),
     text: z.object({ body: z.string() }).partial().optional(),
     button: z.object({ text: z.string() }).partial().optional(),
@@ -89,58 +83,90 @@ const webhookMessageSchema = z
   })
   .passthrough();
 
+const webhookValue = z.object({
+  metadata: z.object({ phone_number_id: z.string() }).optional(),
+  contacts: z.array(z.object({ wa_id: z.string(), profile: z.object({ name: z.string().optional() }).optional() })).optional(),
+  messages: z.array(z.unknown()).optional(),
+  statuses: z.array(z.unknown()).optional(),
+});
+const envelope = z.object({
+  entry: z.array(z.object({ changes: z.array(z.object({ value: z.unknown() })) })),
+});
+function* webhookValues(payload: unknown) {
+  const root = envelope.safeParse(payload);
+  if (!root.success) return;
+  for (const entry of root.data.entry) {
+    for (const change of entry.changes) {
+      const parsed = webhookValue.safeParse(change.value);
+      if (parsed.success) yield parsed.data;
+    }
+  }
+}
+
+const receiptSchema = z.object({
+  id: z.string().min(1).max(512),
+  status: z.enum(["sent", "delivered", "read", "failed"]),
+});
+export function* parseWhatsAppReceipts(payload: unknown) {
+  for (const value of webhookValues(payload)) {
+    const destination = value.metadata?.phone_number_id;
+    if (!destination || !/^\d+$/.test(destination)) continue;
+    for (const raw of value.statuses ?? []) {
+      const parsed = receiptSchema.safeParse(raw);
+      if (parsed.success) yield { destination, provider_id: parsed.data.id, receipt: parsed.data.status };
+    }
+  }
+}
+
 /** Extracts buyer messages from a Cloud API webhook payload. Statuses and
  * other change types yield nothing. Unknown shapes are skipped, not thrown. */
 export function parseWebhookPayload(payload: unknown): InboundWhatsAppMessage[] {
   const out: InboundWhatsAppMessage[] = [];
-  const root = payload as { entry?: Array<{ changes?: Array<{ value?: unknown }> }> } | null;
-  for (const entry of root?.entry ?? []) {
-    for (const change of entry.changes ?? []) {
-      const value = change.value as {
-        messages?: unknown[];
-        contacts?: Array<{ wa_id?: string; profile?: { name?: string } }>;
-      } | null;
-      if (!value?.messages?.length) continue;
-      const names = new Map(
-        (value.contacts ?? []).map((c) => [c.wa_id ?? "", c.profile?.name ?? null] as const),
-      );
-      for (const raw of value.messages) {
-        const parsed = webhookMessageSchema.safeParse(raw);
-        if (!parsed.success) continue;
-        const m = parsed.data;
-        const base = { externalId: m.id, waId: m.from, profileName: names.get(m.from) ?? null, mediaId: null };
-        if (m.type === "text" && m.text?.body) {
-          out.push({ ...base, kind: "text", body: m.text.body });
-        } else if (m.type === "button" && m.button?.text) {
-          out.push({ ...base, kind: "button", body: m.button.text });
-        } else if (m.type === "interactive") {
-          const title = m.interactive?.button_reply?.title ?? m.interactive?.list_reply?.title;
-          if (title) out.push({ ...base, kind: "button", body: title });
-        } else if (m.type === "location" && m.location) {
-          out.push({
-            ...base,
-            kind: "location",
-            body: `location:${m.location.latitude},${m.location.longitude}${m.location.name ? ` (${m.location.name})` : ""}`,
-          });
-        } else if (m.type === "image" && m.image?.id) {
-          out.push({ ...base, kind: "image", body: m.image.caption ?? null, mediaId: m.image.id });
-        } else if ((m.type === "audio" && m.audio?.id) || (m.type === "voice" && m.voice?.id)) {
-          out.push({ ...base, kind: "audio", body: null, mediaId: (m.audio?.id ?? m.voice?.id) as string });
-        }
+  for (const value of webhookValues(payload)) {
+    if (!value?.messages?.length) continue;
+    const names = new Map(
+      (value.contacts ?? []).map((c) => [c.wa_id ?? "", c.profile?.name ?? null] as const),
+    );
+    for (const raw of value.messages) {
+      const parsed = webhookMessageSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      const m = parsed.data;
+      const phoneNumberId = z.string().regex(/^\d+$/).safeParse(value.metadata?.phone_number_id);
+      const base = {
+        phoneNumberId: phoneNumberId.success ? phoneNumberId.data : null, externalId: m.id,
+        waId: m.from, profileName: names.get(m.from) ?? null, mediaId: null,
+        providerTimestamp: m.timestamp ? new Date(Number(m.timestamp) * 1000).toISOString() : undefined,
+      };
+      if (m.type === "text" && m.text?.body) {
+        out.push({ ...base, kind: "text", body: m.text.body });
+      } else if (m.type === "button" && m.button?.text) {
+        out.push({ ...base, kind: "button", body: m.button.text });
+      } else if (m.type === "interactive") {
+        const title = m.interactive?.button_reply?.title ?? m.interactive?.list_reply?.title;
+        if (title) out.push({ ...base, kind: "button", body: title });
+      } else if (m.type === "location" && m.location) {
+        out.push({
+          ...base,
+          kind: "location",
+          body: `location:${m.location.latitude},${m.location.longitude}${m.location.name ? ` (${m.location.name})` : ""}`,
+        });
+      } else if (m.type === "image" && m.image?.id) {
+        out.push({ ...base, kind: "image", body: m.image.caption ?? null, mediaId: m.image.id });
+      } else if ((m.type === "audio" && m.audio?.id) || (m.type === "voice" && m.voice?.id)) {
+        out.push({ ...base, kind: "audio", body: null, mediaId: (m.audio?.id ?? m.voice?.id) as string });
       }
     }
   }
   return out;
 }
 
-/** `X-Hub-Signature-256: sha256=<hmac>` check. No app secret -> accepted
- * (verify-token handshake still gates the endpoint at subscription time). */
+/** `X-Hub-Signature-256: sha256=<hmac>` check requires a configured app secret. */
 export function verifyWebhookSignature(rawBody: string, signatureHeader: string | null, appSecret: string | undefined): boolean {
-  if (!appSecret) return true;
+  if (!appSecret) return false;
   if (!signatureHeader?.startsWith("sha256=")) return false;
   const expected = createHmac("sha256", appSecret).update(rawBody).digest("hex");
   const given = signatureHeader.slice("sha256=".length);
-  if (given.length !== expected.length) return false;
+  if (!/^[a-f0-9]{64}$/.test(given)) return false;
   return timingSafeEqual(Buffer.from(given), Buffer.from(expected));
 }
 
@@ -362,10 +388,7 @@ export async function testWhatsAppConnection(config: WhatsAppConfig): Promise<Wh
 }
 
 export async function sendWhatsAppTestMessage(config: WhatsAppConfig, toDigits: string): Promise<void> {
-  await graph(config, `/${config.phoneNumberId}/messages`, {
-    method: "POST",
-    body: JSON.stringify(buildTextPayload(toDigits, "Wassalha: your WhatsApp is connected ✅")),
-  });
+  await postMessage(config.phoneNumberId, config.accessToken, buildTextPayload(toDigits, "Wassalha: your WhatsApp is connected ✅"), true);
 }
 
 async function downloadMedia(config: WhatsAppConfig, mediaId: string): Promise<{ buffer: Buffer; mime: string }> {
@@ -378,36 +401,23 @@ async function downloadMedia(config: WhatsAppConfig, mediaId: string): Promise<{
 
 // ------------------------------------------------------------------- adapter
 
-async function recipientFor(supabase: Admin, conversationId: string): Promise<{ to: string; config: WhatsAppConfig } | null> {
-  const { data: conversation } = await supabase
-    .from("conversations")
-    .select("merchant_id, customer_id")
-    .eq("id", conversationId)
-    .maybeSingle();
-  if (!conversation?.customer_id) return null;
-  const config = await resolveWhatsAppConfig(supabase, conversation.merchant_id as string);
-  if (!config) return null;
-  const { data: customer } = await supabase
-    .from("customers")
-    .select("wa_id, phone")
-    .eq("id", conversation.customer_id as string)
-    .maybeSingle();
-  const raw = (customer?.wa_id as string | null) ?? (customer?.phone as string | null);
-  const to = raw?.replace(/\D/g, "") ?? "";
-  return to ? { to, config } : null;
-}
-
-async function sendGraph(supabase: Admin, conversationId: string, payloadFor: (to: string) => unknown): Promise<void> {
-  try {
-    const recipient = await recipientFor(supabase, conversationId);
-    if (!recipient) return;
-    await graph(recipient.config, `/${recipient.config.phoneNumberId}/messages`, {
-      method: "POST",
-      body: JSON.stringify(payloadFor(recipient.to)),
-    });
-  } catch (err) {
-    console.error(`[whatsapp] send failed for ${conversationId}:`, err instanceof Error ? err.message : err);
+async function sendGraph(supabase: Admin, conversationId: string, beforeSend: BeforeSend, payloadFor: (to: string) => unknown) {
+  const { data: conversation } = await supabase.from("conversations")
+    .select("merchant_id, customer_id").eq("id", conversationId).eq("channel", "whatsapp").maybeSingle();
+  if (!conversation?.customer_id) throw new DeliveryError("unavailable");
+  const [{ data: customer }, config] = await Promise.all([
+    supabase.from("customers").select("wa_id")
+      .eq("merchant_id", conversation.merchant_id).eq("id", conversation.customer_id).maybeSingle(),
+    resolveWhatsAppConfig(supabase, conversation.merchant_id),
+  ]);
+  // A phone collected during checkout may belong to someone else.
+  const to = customer?.wa_id;
+  if (typeof to !== "string" || !/^\d{6,15}$/.test(to) || config?.source !== "database") {
+    throw new DeliveryError("unavailable");
   }
+  await checkReplyWindow(supabase, conversationId);
+  await beforeSend();
+  return postMessage(config.phoneNumberId, config.accessToken, payloadFor(to), true);
 }
 
 async function signedMediaUrl(supabase: Admin, mediaPath: string): Promise<string | null> {
@@ -418,34 +428,34 @@ async function signedMediaUrl(supabase: Admin, mediaPath: string): Promise<strin
   return data?.signedUrl ?? null;
 }
 
-export const whatsappAdapter: ChannelAdapter = {
-  async sendText(conversationId, text) {
-    const supabase = createAdminClient();
-    await insertOut(conversationId, "text", text);
-    await sendGraph(supabase, conversationId, (to) => buildTextPayload(to, text));
-  },
-  async sendImage(conversationId, mediaPath, caption) {
-    const supabase = createAdminClient();
-    await insertOut(conversationId, "image", caption ?? "", mediaPath);
-    const link = await signedMediaUrl(supabase, mediaPath).catch(() => null);
-    if (!link) return;
-    await sendGraph(supabase, conversationId, (to) => buildImagePayload(to, link, caption));
-  },
-  async sendButtons(conversationId, text, buttons) {
-    const supabase = createAdminClient();
-    await insertOut(conversationId, "buttons", JSON.stringify({ text, buttons }));
-    await sendGraph(supabase, conversationId, (to) => buildButtonsPayload(to, text, buttons));
-  },
-  async sendLocationRequest(conversationId, text) {
-    const supabase = createAdminClient();
-    await insertOut(conversationId, "location_request", text);
-    await sendGraph(supabase, conversationId, (to) => buildLocationRequestPayload(to, text));
-  },
-  async sendPinLink(conversationId, url, text) {
-    const supabase = createAdminClient();
-    await insertOut(conversationId, "pin_link", JSON.stringify({ text, url }));
-    await sendGraph(supabase, conversationId, (to) => buildTextPayload(to, `${text}\n${url}`));
-  },
-};
+type BeforeSend = () => Promise<void>;
+
+export function makeWhatsAppAdapter(beforeSend: BeforeSend): ChannelAdapter {
+  return {
+    async sendText(id, text) {
+      const externalId = await sendGraph(createAdminClient(), id, beforeSend, to => buildTextPayload(to, text));
+      await recordAccepted(id, externalId, "text", text);
+    },
+    async sendImage(id, mediaPath, caption) {
+      const db = createAdminClient();
+      const link = await signedMediaUrl(db, mediaPath).catch(() => null);
+      if (!link) throw new DeliveryError("media");
+      const externalId = await sendGraph(db, id, beforeSend, to => buildImagePayload(to, link, caption));
+      await recordAccepted(id, externalId, "image", caption ?? "", mediaPath);
+    },
+    async sendButtons(id, text, buttons) {
+      const externalId = await sendGraph(createAdminClient(), id, beforeSend, to => buildButtonsPayload(to, text, buttons));
+      await recordAccepted(id, externalId, "buttons", JSON.stringify({ text, buttons }));
+    },
+    async sendLocationRequest(id, text) {
+      const externalId = await sendGraph(createAdminClient(), id, beforeSend, to => buildLocationRequestPayload(to, text));
+      await recordAccepted(id, externalId, "location_request", text);
+    },
+    async sendPinLink(id, url, text) {
+      const externalId = await sendGraph(createAdminClient(), id, beforeSend, to => buildTextPayload(to, `${text}\n${url}`));
+      await recordAccepted(id, externalId, "pin_link", JSON.stringify({ text, url }));
+    },
+  };
+}
 
 export { downloadMedia as downloadWhatsAppMedia };

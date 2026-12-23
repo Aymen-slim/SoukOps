@@ -221,6 +221,22 @@ export const PRO_PRESETS: Record<ProCategory, ProPresetPack> = {
     },
   },
 
+  real_estate: {
+    id: "real_estate", label: "Real Estate / Property Agency", shortLabel: "Real Estate",
+    tagline: "Match apartments for rent or sale and arrange viewings.",
+    defaultDisplayName: "Medina Immobilier", headline: "Rentals and sales in Greater Tunis",
+    bio: "We help buyers and renters compare properties and arrange visits.",
+    locationCity: "Tunis", clinicOrStudioAddress: "", lat: 36.8065, lng: 10.1815,
+    styleRules: "Ask for the listing reference when unclear. Distinguish monthly rent from sale price.",
+    boundariesNote: "Never invent listings, discounts or payment links. Agents approve viewings.",
+    styleSamples: [{ situation: "Ambiguous property", reply: "Vous avez la référence de l’annonce ?" }],
+    opportunityGoals: "Qualified rental and purchase inquiries", opportunityKeywords: ["visite", "location", "achat"],
+    minDealBudgetMillimes: null, services: [], sampleOpportunities: [],
+    sampleAlert: { severity: "info", category: "custom_request", title: "Set up your listings",
+      summary: "Add an available property before connecting your inbox.", recommended_action: "Open Properties", draft_reply: "" },
+    welcomeBriefing: { headline: "Prepare your first viewing", highlights: ["Manage rentals and sales in Properties."],
+      actionItems: ["Add a listing", "Connect your calendar", "Test a viewing request"] },
+  },
   cameraman: {
     id: "cameraman",
     label: "Cameraman / Photographer / Media",

@@ -1,7 +1,6 @@
 import { after, NextResponse } from "next/server";
 import {
   parseFacebookWebhook,
-  resolveFacebookVerifyToken,
   type FacebookPlatform,
   type InboundFacebookMessage,
 } from "@/lib/channels/facebook";
@@ -20,9 +19,7 @@ export async function GET(request: Request) {
   const mode = url.searchParams.get("hub.mode");
   const token = url.searchParams.get("hub.verify_token");
   const challenge = url.searchParams.get("hub.challenge");
-  const supabase = createAdminClient();
-  const merchant = await merchantForFacebookPage(supabase, null);
-  const expected = merchant ? await resolveFacebookVerifyToken(supabase, merchant.id) : getServerEnv().FACEBOOK_VERIFY_TOKEN;
+  const expected = getServerEnv().FACEBOOK_VERIFY_TOKEN;
   if (mode === "subscribe" && expected && token === expected && challenge) {
     return new NextResponse(challenge, { status: 200 });
   }
@@ -163,25 +160,38 @@ export async function POST(request: Request) {
 
   const supabase = createAdminClient();
   const stored: Array<{ conversationId: string; kind: "text" | "image" | "audio" | "button" }> = [];
-  const byPage = new Map<string, string>();
+  const byPage = new Map<string, { id: string; blocked: boolean; aiSuspended: boolean }>();
+  const aiPausedConvs = new Set<string>();
   for (const message of parseFacebookWebhook(payload)) {
     try {
-      let merchantId = byPage.get(message.pageId);
-      if (!merchantId) {
-        const merchant = await merchantForFacebookPage(supabase, message.pageId || null);
+      let info = byPage.get(message.pageId);
+      if (!info) {
+        const merchant = await merchantForFacebookPage(supabase, message.pageId || null, message.platform);
         if (!merchant) continue;
-        merchantId = merchant.id;
-        byPage.set(message.pageId, merchantId);
+        info = {
+          id: merchant.id,
+          blocked: merchant.account_status === "suspended",
+          aiSuspended: merchant.ai_suspended,
+        };
+        byPage.set(message.pageId, info);
       }
-      const row = await storeInbound(supabase, merchantId, message);
-      if (row) stored.push(row);
+      if (info.blocked) continue;
+      const row = await storeInbound(supabase, info.id, message);
+      if (row) {
+        stored.push(row);
+        if (info.aiSuspended) aiPausedConvs.add(row.conversationId);
+      }
     } catch (err) {
       console.error(`[facebook] inbound ${message.externalId} failed:`, err instanceof Error ? err.message : err);
     }
   }
 
   const byConversation = new Map<string, "text" | "image" | "audio" | "button">();
-  for (const row of stored) byConversation.set(row.conversationId, row.kind);
+  for (const row of stored) {
+    if (!aiPausedConvs.has(row.conversationId)) {
+      byConversation.set(row.conversationId, row.kind);
+    }
+  }
   for (const [conversationId, kind] of byConversation) {
     after(async () => {
       await new Promise((resolve) => setTimeout(resolve, burstDelayMs(kind)));

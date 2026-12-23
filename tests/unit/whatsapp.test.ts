@@ -32,6 +32,12 @@ function payloadWith(messages: unknown[]) {
 }
 
 describe("WhatsApp webhook parsing", () => {
+  it("keeps each destination separate in mixed agency payloads", () => {
+    const changes = ["101","202"].map(id => ({value:{metadata:{phone_number_id:id},
+      messages:[{id:"m"+id,from:"21622123456",type:"text",text:{body:"Visite"}}]}}));
+    expect(parseWebhookPayload({entry:[{changes}]}).map(m=>m.phoneNumberId)).toEqual(["101","202"]);
+  });
+
   it("extracts text, button, location, image and voice messages", () => {
     const parsed = parseWebhookPayload(
       payloadWith([
@@ -63,14 +69,14 @@ describe("WhatsApp webhook parsing", () => {
 });
 
 describe("WhatsApp signature + payload builders", () => {
-  it("verifies X-Hub-Signature-256 and accepts when no secret is set", () => {
+  it("verifies X-Hub-Signature-256 and rejects when no secret is set", () => {
     const raw = JSON.stringify({ hello: "world" });
     const secret = "app-secret";
     const signature = `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}`;
     expect(verifyWebhookSignature(raw, signature, secret)).toBe(true);
     expect(verifyWebhookSignature(raw, signature, "wrong")).toBe(false);
     expect(verifyWebhookSignature(raw, null, secret)).toBe(false);
-    expect(verifyWebhookSignature(raw, null, undefined)).toBe(true);
+    expect(verifyWebhookSignature(raw, null, undefined)).toBe(false);
   });
 
   it("builds Graph payloads, capping buttons at 3 and titles at 20 chars", () => {
@@ -104,7 +110,7 @@ describe("Embedded Signup (one-click link)", () => {
 
   it("builds the code-exchange URL with encoded credentials", () => {
     const url = buildTokenExchangeUrl("app 1", "sec/ret", "co de");
-    expect(url).toContain("graph.facebook.com/v21.0/oauth/access_token");
+    expect(url).toContain("graph.facebook.com/v25.0/oauth/access_token");
     expect(url).toContain("client_id=app+1");
     expect(url).toContain("client_secret=sec%2Fret");
     expect(url).toContain("code=co+de");

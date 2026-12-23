@@ -47,7 +47,7 @@ describe("Facebook webhook parsing (Messenger + Instagram)", () => {
       state: "messenger.abc",
       scope: "pages_messaging,pages_show_list",
     });
-    expect(url).toContain("facebook.com/v21.0/dialog/oauth");
+    expect(url).toContain("facebook.com/v25.0/dialog/oauth");
     expect(url).toContain("client_id=1476562851235645");
     expect(url).toContain("scope=pages_messaging");
     const wa = buildOAuthDialogUrl({

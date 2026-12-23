@@ -70,6 +70,8 @@ const schema = z.object({
   // --- App ---
   APP_BASE_URL: z.string().default("http://localhost:3000"),
   SIMULATOR_PUBLIC: z.string().default("true"),
+  ADMIN_EMAILS: z.string().optional(),
+  USD_TO_TND_RATE: z.coerce.number().positive().default(3.1),
 
   // --- Channels (Meta Cloud API) ---
   WHATSAPP_PHONE_NUMBER_ID: z.string().optional(),
@@ -86,12 +88,24 @@ const schema = z.object({
   INSTAGRAM_BUSINESS_ID: z.string().optional(),
   INSTAGRAM_ACCESS_TOKEN: z.string().optional(),
 
-  // --- Google Places (New) & Google Calendar OAuth ---
+  // --- Google Places (New), Geocoding v4, Maps JS & Google Calendar OAuth ---
   GOOGLE_PLACES_API_KEY: z.string().optional(),
   GOOGLE_MAPS_API_KEY: z.string().optional(),
+  NEXT_PUBLIC_GOOGLE_MAPS_API_KEY: z.string().optional(),
+  NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID: z.string().optional(),
   GOOGLE_OAUTH_CLIENT_ID: z.string().optional(),
   GOOGLE_OAUTH_CLIENT_SECRET: z.string().optional(),
   GOOGLE_OAUTH_REDIRECT_URI: z.string().optional(),
+
+  // --- Shopify Integration (Admin GraphQL + OAuth + Webhooks) ---
+  SHOPIFY_API_KEY: z.string().optional(),
+  SHOPIFY_API_SECRET: z.string().optional(),
+  SHOPIFY_API_VERSION: z.string().default("2025-10"),
+  SHOPIFY_SCOPES: z
+    .string()
+    .default(
+      "read_products,write_products,read_inventory,write_inventory,read_locations,read_orders,write_orders,read_customers",
+    ),
 
   // --- Courier ---
   FD_API_BASE_URL: z.string().optional(),
@@ -224,7 +238,10 @@ export function providerStatus() {
     supabaseAdmin: Boolean(env.supabaseUrl && env.supabaseSecretKey),
     whatsappEnv: Boolean(env.WHATSAPP_PHONE_NUMBER_ID && env.WHATSAPP_ACCESS_TOKEN),
     googlePlaces: Boolean(env.GOOGLE_PLACES_API_KEY ?? env.GOOGLE_MAPS_API_KEY),
+    googleGeocoding: Boolean(env.GOOGLE_PLACES_API_KEY ?? env.GOOGLE_MAPS_API_KEY),
+    googleMapsBrowser: Boolean(env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY),
     googleCalendarOAuth: Boolean(env.GOOGLE_OAUTH_CLIENT_ID && env.GOOGLE_OAUTH_CLIENT_SECRET),
+    shopifyOAuth: Boolean(env.SHOPIFY_API_KEY && env.SHOPIFY_API_SECRET),
     llmProvider: fastLlm,
     fastLlmProvider: fastLlm,
     reasoningLlmProvider: reasoningLlm,

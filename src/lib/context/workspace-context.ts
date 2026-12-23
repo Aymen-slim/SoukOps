@@ -381,6 +381,7 @@ export interface EcommerceKnowledgePacket {
   allowedCatalogMillimes: number[];
   catalogIndex: CatalogIndexItem[];
   activeNotes: WorkspaceContextEntry[];
+  freeDeliveryThresholdMillimes: number | null;
   autoSummary: {
     productCount: number;
     feeZoneCount: number;
@@ -647,6 +648,7 @@ export async function loadEcommerceKnowledgePacket(
     allowedCatalogMillimes: [...allowedSet],
     catalogIndex,
     activeNotes: notes,
+    freeDeliveryThresholdMillimes: freeThreshold,
     autoSummary: {
       productCount: catalogIndex.length,
       feeZoneCount: fees.length,

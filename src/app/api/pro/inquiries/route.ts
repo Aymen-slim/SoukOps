@@ -50,14 +50,24 @@ export async function GET(request: Request) {
     (services ?? []).map((s) => [String(s.id), { title: String(s.title), priceDisplay: String(s.price_display ?? "") }]),
   );
 
-  const enriched = (inquiries ?? []).map((row) => {
-    const svc = typeof row.service_id === "string" ? svcMap.get(row.service_id) : null;
-    return {
-      ...row,
-      serviceTitle: svc?.title ?? null,
-      servicePriceDisplay: svc?.priceDisplay ?? null,
-    };
-  });
+  const enriched = (inquiries ?? [])
+    .map((row) => {
+      const svc = typeof row.service_id === "string" ? svcMap.get(row.service_id) : null;
+      const details =
+        row.extracted_details && typeof row.extracted_details === "object"
+          ? (row.extracted_details as Record<string, unknown>)
+          : {};
+      const leadScore = typeof details.leadScore === "number" ? details.leadScore : null;
+      const leadStage = typeof details.leadStage === "string" ? details.leadStage : null;
+      return {
+        ...row,
+        serviceTitle: svc?.title ?? null,
+        servicePriceDisplay: svc?.priceDisplay ?? null,
+        leadScore,
+        leadStage,
+      };
+    })
+    .sort((a, b) => (b.leadScore ?? 0) - (a.leadScore ?? 0) || String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? "")));
 
   return NextResponse.json({ inquiries: enriched });
 }
@@ -130,7 +140,8 @@ export async function PATCH(request: Request) {
         .filter(Boolean)
         .join("\n");
 
-    await channelAdapter.sendText(inquiry.conversation_id, messageText);
+    const result = await channelAdapter.sendText(inquiry.conversation_id, messageText, { staffMerchantId: merchant.id });
+    if (!result.ok) return NextResponse.json(result, { status: 502 });
 
     if (profile) {
       const p = profile as {
@@ -151,6 +162,7 @@ export async function PATCH(request: Request) {
           inquiry.conversation_id,
           pinUrl,
           `📍 ${p.display_name ?? merchant.name}: ${p.clinic_or_studio_address || p.location_city || "Tunis"}`,
+          { staffMerchantId: merchant.id },
         );
       }
     }

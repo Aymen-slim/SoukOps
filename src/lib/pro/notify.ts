@@ -1,3 +1,4 @@
+import { GRAPH_BASE } from "@/lib/channels/delivery";
 import { buildTextPayload, resolveWhatsAppConfig, type WhatsAppConfig } from "@/lib/channels/whatsapp";
 import { normalizeTunisianPhone } from "@/lib/domain/derja";
 import { getServerEnv } from "@/lib/env";
@@ -5,8 +6,6 @@ import type { createAdminClient } from "@/lib/supabase/admin";
 import type { AlertCategory, AlertSeverity, ProProfileRow } from "./types";
 
 type AdminClient = ReturnType<typeof createAdminClient>;
-
-const GRAPH_BASE = "https://graph.facebook.com/v21.0";
 
 export interface ProAlertNotificationInput {
   id?: string | null;

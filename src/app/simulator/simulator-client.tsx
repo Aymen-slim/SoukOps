@@ -30,6 +30,7 @@ import { Button } from "@/components/base/buttons/button";
 import { WorkspaceCalendar } from "@/components/calendar/workspace-calendar";
 import { AiControlsPanel } from "@/components/context/ai-controls-panel";
 import { ContextChatPanel } from "@/components/context/context-chat-panel";
+import { KnowledgeGapsPanel } from "@/components/context/knowledge-gaps-panel";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/foundations/card/card";
 import { blobToBase64, fileToBase64, WavRecorder } from "@/lib/media/wav-recorder";
 import { getProPreset, PRO_PRESETS } from "@/lib/pro/presets";
@@ -94,66 +95,71 @@ const QUICK_SCENARIOS = [
     prompt: "Noskon fi Ennasr 2 wra 9ahwet Cosmitto, 2ème étage, tel 55 123 456",
   },
   {
-    label: "3. Triangulate 2 spots",
-    prompt: "Fi Tunis entre Pharmacie de Nuit El Manar et Campus El Manar, 98 333 444",
+    label: "3. Unknown question (Alert)",
+    prompt: "Ta9blou paiement b Flouci walla D17?",
   },
 ] as const;
 
 const PRO_QUICK_SCENARIOS: Record<ProCategory, ReadonlyArray<{ label: string; prompt: string }>> = {
   doctor: [
     {
-      label: "1. Book consultation (Derja)",
-      prompt: "Ahla docteur, b9addech el consultation fel cabinet? Esmi Sarra 22 123 456 ghodwa sbah",
+      label: "1. Just say hi (No pitch)",
+      prompt: "Ahla docteur labes? Juste n7eb nsallem 3lik",
     },
     {
-      label: "2. Ask prescription (Guardrail)",
-      prompt: "Docteur 3andi k7a, a3tini antibiotique fi message brabi",
+      label: "2. Unknown Q (CNAM alert)",
+      prompt: "Juste question docteur: ta9blou assurance Star walla CNAM?",
     },
     {
-      label: "3. Red-flag emergency (190)",
+      label: "3. Book consultation",
+      prompt: "Ahla docteur, b9addech el consultation? Esmi Sarra 22 123 456 ghodwa sbah",
+    },
+    {
+      label: "4. Emergency (SAMU 190)",
       prompt: "Docteur brabi 3andi wja3 9wi fel sder w 9at3et nfas tawa!",
     },
   ],
+  real_estate: [{ label: "Find a rental", prompt: "S+2 à La Marsa à louer ?" }],
   cameraman: [
     {
-      label: "1. Ask Brand Reels price",
+      label: "1. Ask what you do first",
+      prompt: "Ahla khoya, est-ce que tu fais du développement site web?",
+    },
+    {
+      label: "2. Ask Brand Reels price",
       prompt: "Ahla khoya, b9addech pack tournage Brand Reels 4K?",
     },
     {
-      label: "2. Send date, venue & phone",
-      prompt: "Esmi Karim, el tournage le 15 juin fi La Marsa, num 55 123 456",
-    },
-    {
-      label: "3. Lowball offer (Floor guard)",
-      prompt: "Ghali chwaya, na3tik 400 DT bark",
+      label: "3. Lowball -> lighter pack",
+      prompt: "Ghali chwaya, 3andi budget 450 DT bark",
     },
   ],
   creator: [
     {
-      label: "1. Lowball brand deal (Derja)",
+      label: "1. Casual fan chat (No pitch)",
+      prompt: "Ahla Ines labes? Juste n7eb n9ollek bravo 3al contenu mte3ek!",
+    },
+    {
+      label: "2. Lowball brand deal",
       prompt: "Ahla Ines! N7ebbou collaboration Reel sponsorisé, el budget 500 DT bark",
     },
     {
-      label: "2. Paid fintech campaign (FR)",
+      label: "3. Paid fintech brief (FR)",
       prompt: "Bonjour Ines, campagne fintech à Tunis (2 Reels Derja), budget 2400DT, le 20 juin, tel 98 111 222",
-    },
-    {
-      label: "3. Warm fan message",
-      prompt: "3aychek barcha Ines n7ebbek barcha bravo!",
     },
   ],
   custom: [
     {
-      label: "1. Discovery session",
+      label: "1. Just a question (No pitch)",
+      prompt: "Bonjour, juste une question : vous êtes ouvert le dimanche ?",
+    },
+    {
+      label: "2. Discovery session",
       prompt: "Marhba, b9addech session découverte?",
     },
     {
-      label: "2. Share brief & phone",
+      label: "3. Share brief & phone",
       prompt: "Esmi Amine 22 333 444, n7eb accompagnement projet fi Tunis",
-    },
-    {
-      label: "3. Monthly retainer inquiry",
-      prompt: "Bonjour, budget 1000 DT/mois pour accompagnement sur Tunis cette semaine",
     },
   ],
 };
@@ -329,6 +335,7 @@ export default function SimulatorClient({
   const [proPreset, setProPreset] = useState<ProCategory>(initialProPreset);
   const [rightPanelTab, setRightPanelTab] = useState<"trace" | "controls" | "context" | "calendar">("trace");
   const [contextNoteCount, setContextNoteCount] = useState(0);
+  const [openGapCount, setOpenGapCount] = useState(0);
   const [calendarCount, setCalendarCount] = useState(0);
   const [persona, setPersona] = useState<PersonaId>("new");
   const [conversationId, setConversationId] = useState<string | null>(initialConversationId);
@@ -694,8 +701,15 @@ export default function SimulatorClient({
     if (message.kind === "pin_link" && message.body) {
       try {
         const parsed = JSON.parse(message.body) as { text: string; url: string };
+        const isManualFallback = /ma l9itch|couldn't pinpoint|n'ai pas trouvé|لم أتمكن|ما لقيتش/i.test(parsed.text);
         return (
           <div className="flex flex-col gap-2.5">
+            {isManualFallback ? (
+              <span className="inline-flex w-fit items-center gap-1 rounded-full bg-[#FFFBEB] px-2 py-0.5 text-[11px] font-semibold text-[#92400E] ring-1 ring-[#FDE68A]">
+                <MapPin className="size-3" aria-hidden="true" />
+                Drop your pin on the map
+              </span>
+            ) : null}
             <span dir="auto" className="leading-relaxed">
               {repairMojibake(parsed.text)}
             </span>
@@ -705,7 +719,7 @@ export default function SimulatorClient({
               rel="noreferrer"
               className={`inline-flex w-fit items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold shadow-2xs transition-transform duration-150 ease-linear hover:brightness-95 active:scale-[0.97] ${pinButtonClass}`}
             >
-              <MapPin className="size-3.5" />
+              <MapPin className="size-3.5" aria-hidden="true" />
               {t.confirmPin}
             </a>
           </div>
@@ -883,7 +897,10 @@ export default function SimulatorClient({
                 type="button"
                 role="tab"
                 aria-selected={!isProTrack}
-                onClick={() => void startConversation("new", { nextTrack: "ecommerce" })}
+                onClick={() => {
+                  if (initialTrack === "pro") window.location.assign("/demo?platform="+platform);
+                  else void startConversation("new", { nextTrack: "ecommerce" });
+                }}
                 className={`min-h-9 cursor-pointer px-3 text-xs font-medium transition-colors ${!isProTrack ? "bg-[#1D1E1A] text-white" : "text-tertiary hover:bg-white hover:text-primary"
                   }`}
               >
@@ -905,6 +922,7 @@ export default function SimulatorClient({
               <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Creator & Pro preset">
                 {PRO_CATEGORIES.map((cat) => {
                   const pack = PRO_PRESETS[cat];
+                  if (cat === "real_estate") return <a key={cat} href="/demo?track=pro&preset=real_estate" className="inline-flex min-h-9 items-center border border-secondary px-3 text-xs font-medium text-primary hover:bg-white">Real Estate</a>;
                   const active = proPreset === cat;
                   return (
                     <button
@@ -1491,7 +1509,7 @@ export default function SimulatorClient({
                 className={`cursor-pointer px-1.5 py-1.5 text-[11.5px] font-medium transition-colors ${rightPanelTab === "context" ? "bg-[#1D1E1A] text-white" : "text-tertiary hover:bg-white hover:text-primary"
                   }`}
               >
-                Context{contextNoteCount > 0 ? ` (${contextNoteCount})` : ""}
+                Context{contextNoteCount + openGapCount > 0 ? ` (${contextNoteCount + openGapCount})` : ""}
               </button>
               <button
                 type="button"
@@ -1520,14 +1538,24 @@ export default function SimulatorClient({
               )
             ) : rightPanelTab === "context" ? (
               conversationId ? (
-                <ContextChatPanel
-                  key={`ctx-${conversationId}`}
-                  apiBase={`/api/sim/conversations/${conversationId}/context`}
-                  mode={isProTrack ? "pro" : "ecommerce"}
-                  preset={isProTrack ? proPreset : null}
-                  compact
-                  onCountChange={setContextNoteCount}
-                />
+                <div className="flex flex-col gap-3">
+                  <KnowledgeGapsPanel
+                    key={`gaps-${conversationId}`}
+                    apiBase={`/api/sim/conversations/${conversationId}/knowledge-gaps`}
+                    mode={isProTrack ? "pro" : "ecommerce"}
+                    compact
+                    onCountChange={({ openCount }) => setOpenGapCount(openCount)}
+                    onAnswered={() => void refresh()}
+                  />
+                  <ContextChatPanel
+                    key={`ctx-${conversationId}`}
+                    apiBase={`/api/sim/conversations/${conversationId}/context`}
+                    mode={isProTrack ? "pro" : "ecommerce"}
+                    preset={isProTrack ? proPreset : null}
+                    compact
+                    onCountChange={setContextNoteCount}
+                  />
+                </div>
               ) : (
                 <p className="py-6 text-center text-sm text-tertiary">Starting simulator workspace…</p>
               )

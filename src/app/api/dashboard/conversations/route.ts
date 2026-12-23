@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireMerchant } from "@/lib/dashboard/guard";
+import { latestIssue, messageStatus, recentSendIssues } from "@/lib/channels/delivery";
 
 function previewMessage(kind: string | undefined, body: string | null): string | null {
   if (!body) return null;
@@ -20,7 +21,7 @@ export async function GET() {
   const { supabase, merchant } = gate;
   const { data: conversations, error } = await supabase
     .from("conversations")
-    .select("id, ai_paused, customer_id, updated_at")
+    .select("id, channel, ai_paused, customer_id, updated_at")
     .eq("merchant_id", merchant.id)
     .order("updated_at", { ascending: false })
     .limit(40);
@@ -28,14 +29,15 @@ export async function GET() {
 
   const ids = (conversations ?? []).map((row) => row.id as string);
   const customerIds = [...new Set((conversations ?? []).map((row) => row.customer_id).filter((id): id is string => Boolean(id)))];
-  const [{ data: customers }, { data: messages }, { data: logs }] = await Promise.all([
+  const [issues, { data: customers }, { data: messages }, { data: logs }] = await Promise.all([
+    recentSendIssues(supabase, ids),
     customerIds.length
       ? supabase.from("customers").select("id, name, phone").in("id", customerIds)
       : Promise.resolve({ data: [] as { id: string; name: string | null; phone: string | null }[] }),
     ids.length
       ? supabase
           .from("messages")
-          .select("conversation_id, body, direction, kind, created_at")
+          .select("*")
           .in("conversation_id", ids)
           .order("created_at", { ascending: false })
           .limit(200)
@@ -56,6 +58,9 @@ export async function GET() {
     const handover = (logs ?? []).find((entry) => entry.conversation_id === row.id);
     return {
       id: row.id as string,
+      channel: row.channel,
+      deliveryStatus: messageStatus(last),
+      sendIssue: latestIssue(issues.get(row.id), last?.created_at),
       aiPaused: Boolean(row.ai_paused),
       customerName: (customer?.name as string | null) ?? null,
       phone: (customer?.phone as string | null) ?? null,

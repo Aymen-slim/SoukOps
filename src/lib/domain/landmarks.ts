@@ -1,4 +1,10 @@
 import { getServerEnv } from "@/lib/env";
+import {
+  extractTunisiaAdminFromComponents,
+  GMP_SOLUTION_ID,
+  type GoogleAddressComponent,
+  type PlacePrecision,
+} from "@/lib/domain/google-geocoding";
 import { governoratePoint, inTunisiaBounds, localityPoint, lookupLocality } from "@/lib/geo/tunisia";
 import { createAdminClient } from "@/lib/supabase/admin";
 
@@ -18,6 +24,8 @@ type AdminClient = ReturnType<typeof createAdminClient>;
 export const LANDMARK_MIN_SCORE = 0.35;
 export const MAX_TRIANGULATION_KM = 12;
 
+export type CandidatePrecision = PlacePrecision;
+
 export interface LandmarkCandidate {
   id: string;
   name: string;
@@ -27,6 +35,10 @@ export interface LandmarkCandidate {
   lng: number;
   score: number;
   source?: "snapshot" | "nominatim" | "ai_osm" | "neighborhood" | "google";
+  precision?: CandidatePrecision;
+  formattedAddress?: string | null;
+  placeId?: string | null;
+  viewport?: { south: number; west: number; north: number; east: number } | null;
 }
 
 export interface LatLng {
@@ -535,14 +547,23 @@ interface GooglePlaceRaw {
   id?: string;
   displayName?: { text?: string };
   formattedAddress?: string;
+  shortFormattedAddress?: string;
   location?: { latitude?: number; longitude?: number };
+  viewport?: {
+    low?: { latitude?: number; longitude?: number };
+    high?: { latitude?: number; longitude?: number };
+  };
+  types?: string[];
+  primaryType?: string;
+  addressComponents?: GoogleAddressComponent[];
 }
 
-/** Distance tiers shared with the Nominatim ranker (see searchNominatimCandidates). */
+/** Distance tiers calibrated for Tunisian metro areas (e.g. Greater Tunis ~22 km). */
 function geoBoostForDistance(distKm: number): number {
-  if (distKm <= 4) return 0.3;
-  if (distKm <= 12) return 0.2;
-  if (distKm <= 30) return 0.08;
+  if (distKm <= 3) return 0.18;
+  if (distKm <= 10) return 0.14;
+  if (distKm <= 22) return 0.1;
+  if (distKm <= 40) return 0.04;
   if (distKm > 65) return -0.35;
   return 0;
 }
@@ -571,20 +592,14 @@ export function isAmbiguousPair(
 ): boolean {
   if (!top || !second || top.id === second.id) return false;
   if (second.source === "neighborhood") return false;
+  if (second.precision === "city" || second.precision === "neighborhood") return false;
   if (Math.abs(top.lat - second.lat) < 1e-6 && Math.abs(top.lng - second.lng) < 1e-6) return false;
-  // Google results are distance-ordered to the buyer's city: a same-named
-  // branch kilometres away is not a real alternative, however it scored.
+  // Google results are relevance+proximity ranked: a same-named branch
+  // kilometres away is not a real alternative, however it scored.
   if (top.source === "google" && haversineKm(top, second) > 3) return false;
   return top.score - second.score < 0.04;
 }
 
-/**
- * Parses a Google Places API (New) `places:searchText` response into ranked
- * candidates. Pure and deterministic: hits outside Tunisia are dropped, then
- * code re-ranks by Google relevance + name-token overlap + distance to the
- * buyer's city anchor, so the nearest credible match wins over a same-named
- * place in another governorate. Exported for unit tests.
- */
 /** Generic place-type words: matching only these never proves a name match. */
 const GENERIC_PLACE_TOKENS = new Set([
   "cafe",
@@ -614,6 +629,8 @@ const GENERIC_PLACE_TOKENS = new Set([
   "supermarche",
   "mall",
   "salon",
+  "tunisie",
+  "tunisia",
   "مقهى",
   "قهوة",
   "صيدلية",
@@ -623,6 +640,128 @@ const GENERIC_PLACE_TOKENS = new Set([
   "طريق",
 ]);
 
+const BROAD_GOOGLE_CITY_TYPES = new Set([
+  "country",
+  "administrative_area_level_1",
+  "administrative_area_level_2",
+  "locality",
+  "postal_code",
+]);
+
+const GOOGLE_NEIGHBORHOOD_TYPES = new Set([
+  "sublocality",
+  "sublocality_level_1",
+  "sublocality_level_2",
+  "neighborhood",
+  "colloquial_area",
+]);
+
+const GOOGLE_STREET_TYPES = new Set([
+  "route",
+  "intersection",
+  "street_address",
+  "street_number",
+  "premise",
+  "subpremise",
+]);
+
+/** Fast bounded Levenshtein distance (returns maxDist + 1 when exceeded). */
+function boundedEditDistance(a: string, b: string, maxDist: number): number {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
+  const prev = new Array<number>(b.length + 1);
+  const curr = new Array<number>(b.length + 1);
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    curr[0] = i;
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    for (let j = 0; j <= b.length; j++) prev[j] = curr[j];
+  }
+  return prev[b.length];
+}
+
+/** Fuzzy token similarity supporting Arabizi/French spelling variations (e.g. cosmito <-> cosmitto). */
+function fuzzyTokenMatch(queryToken: string, candidateTokens: Set<string>): number {
+  if (candidateTokens.has(queryToken)) return 1;
+  const maxDist = queryToken.length >= 8 ? 2 : queryToken.length >= 5 ? 1 : 0;
+  let best = 0;
+  for (const cand of candidateTokens) {
+    if (queryToken.length >= 4 && cand.length >= 4 && (cand.startsWith(queryToken) || queryToken.startsWith(cand))) {
+      best = Math.max(best, 0.9);
+      continue;
+    }
+    if (maxDist > 0 && boundedEditDistance(queryToken, cand, maxDist) <= maxDist) {
+      best = Math.max(best, 0.85);
+    }
+  }
+  return best;
+}
+
+/** Classifies a Google Places result into exact POI, street, neighborhood, or coarse city. */
+export function classifyGooglePlacePrecision(
+  types?: string[],
+  primaryType?: string,
+): CandidatePrecision {
+  const all = new Set<string>([...(types ?? []), ...(primaryType ? [primaryType] : [])]);
+  if (all.size === 0) return "exact_poi";
+  if (primaryType && BROAD_GOOGLE_CITY_TYPES.has(primaryType)) return "city";
+  if (primaryType && GOOGLE_NEIGHBORHOOD_TYPES.has(primaryType)) return "neighborhood";
+  if (primaryType && GOOGLE_STREET_TYPES.has(primaryType)) return "street";
+
+  const nonPolitical = [...all].filter((t) => t !== "political" && t !== "geocode");
+  if (nonPolitical.length > 0 && nonPolitical.every((t) => BROAD_GOOGLE_CITY_TYPES.has(t))) {
+    return "city";
+  }
+  if (nonPolitical.length > 0 && nonPolitical.every((t) => GOOGLE_NEIGHBORHOOD_TYPES.has(t) || BROAD_GOOGLE_CITY_TYPES.has(t))) {
+    return "neighborhood";
+  }
+  if (nonPolitical.some((t) => GOOGLE_STREET_TYPES.has(t)) && !nonPolitical.includes("point_of_interest") && !nonPolitical.includes("establishment")) {
+    return "street";
+  }
+  return "exact_poi";
+}
+
+function normalizePlaceViewport(
+  vp?: { low?: { latitude?: number; longitude?: number }; high?: { latitude?: number; longitude?: number } } | null,
+): { south: number; west: number; north: number; east: number } | null {
+  const south = vp?.low?.latitude;
+  const west = vp?.low?.longitude;
+  const north = vp?.high?.latitude;
+  const east = vp?.high?.longitude;
+  if (
+    typeof south === "number" &&
+    typeof west === "number" &&
+    typeof north === "number" &&
+    typeof east === "number" &&
+    Number.isFinite(south) &&
+    Number.isFinite(west) &&
+    Number.isFinite(north) &&
+    Number.isFinite(east)
+  ) {
+    return { south, west, north, east };
+  }
+  return null;
+}
+
+/**
+ * Parses a Google Places API (New) `places:searchText` response into ranked
+ * candidates. Pure and deterministic:
+ * - Drops hits outside Tunisia.
+ * - Uses fuzzy Levenshtein/prefix + cross-script matching so Tunisian Arabizi
+ *   typos (cosmito -> Cosmitto) and Arabic queries against French business names
+ *   succeed instead of silently falling back to coarse centroids.
+ * - Classifies each hit's precision (exact_poi / street / neighborhood / city).
+ * - Ranks by composite score (name match + Google relevance + precision + soft
+ *   proximity to anchor), preventing a weak hit near the city centroid from
+ *   beating an exact place match in a suburb.
+ */
 export function parseGooglePlacesResponse(
   body: unknown,
   fallback: { governorate?: string | null; delegation?: string | null } = {},
@@ -631,7 +770,17 @@ export function parseGooglePlacesResponse(
   const places = (body as { places?: GooglePlaceRaw[] } | null)?.places;
   if (!Array.isArray(places)) return [];
   const queryTokens = opts.query ? landmarkTokens(opts.query) : new Set<string>();
-  const distinctiveTokens = new Set([...queryTokens].filter((t) => !GENERIC_PLACE_TOKENS.has(t)));
+  const localityTokens = landmarkTokens([fallback.governorate, fallback.delegation].filter(Boolean).join(" "));
+  const nonGenericTokens = new Set([...queryTokens].filter((t) => !GENERIC_PLACE_TOKENS.has(t)));
+  const nonLocalityDistinctive = new Set(
+    [...nonGenericTokens].filter((t) => !localityTokens.has(t) && t.length >= 2 && !/^\d+$/.test(t)),
+  );
+  // Prefer non-locality distinctive tokens so "7anout khali Ennasr 2" or
+  // "Café Cosmito Ennasr 2" never matches an unrelated spot merely on "Ennasr" or "2".
+  const distinctiveTokens = nonLocalityDistinctive.size > 0 ? nonLocalityDistinctive : nonGenericTokens;
+  const queryHasArabic = Boolean(opts.query && /[\u0600-\u06FF]/.test(opts.query));
+  const targetDelNorm = fallback.delegation ? stripDiacritics(fallback.delegation.toLowerCase()) : null;
+
   const valid: Array<{ place: GooglePlaceRaw; lat: number; lng: number }> = [];
   const seen = new Set<string>();
   for (const place of places) {
@@ -643,93 +792,191 @@ export function parseGooglePlacesResponse(
     seen.add(key);
     valid.push({ place, lat, lng });
   }
+
   const n = valid.length;
   const scored = valid.map(({ place, lat, lng }, i) => {
-    const address = place.formattedAddress?.trim() ?? "";
-    const detected = lookupLocality(address);
+    const address = place.formattedAddress?.trim() ?? place.shortFormattedAddress?.trim() ?? "";
+    const admin = extractTunisiaAdminFromComponents(place.addressComponents, address);
     const name = place.displayName?.text?.trim() || address.split(",")[0]?.trim() || "Google Maps place";
+    const precision = classifyGooglePlacePrecision(place.types, place.primaryType);
     const relevance = n <= 1 ? 1 : (n - i) / n;
-    let tokenScore = 0.5;
-    if (queryTokens.size > 0) {
-      const hitTokens = landmarkTokens(`${name} ${address}`);
-      let overlap = 0;
-      for (const t of queryTokens) {
-        if (hitTokens.has(t)) overlap += 1;
+
+    const nameTokens = landmarkTokens(name);
+    const allHitTokens = landmarkTokens(`${name} ${address}`);
+    const hitHasArabic = /[\u0600-\u06FF]/.test(`${name} ${address}`);
+    const isCrossScript = queryHasArabic && !hitHasArabic;
+
+    let tokenScore = 0.55;
+    if (queryTokens.size > 0 && !isCrossScript) {
+      let weightedSum = 0;
+      for (const qt of queryTokens) {
+        const inName = fuzzyTokenMatch(qt, nameTokens);
+        const inFull = inName > 0 ? inName : fuzzyTokenMatch(qt, allHitTokens) * 0.65;
+        weightedSum += inFull;
       }
-      tokenScore = overlap / queryTokens.size;
+      tokenScore = weightedSum / queryTokens.size;
+    } else if (isCrossScript) {
+      // Cross-script Arabic -> French Google match: rely on Google's semantic ranking.
+      tokenScore = 0.72;
     }
-    const geoBoost = opts.anchor ? geoBoostForDistance(haversineKm({ lat, lng }, opts.anchor)) : 0;
-    // Name gate: Google always returns *something* fuzzy. When the buyer
-    // named a specific place, a hit sharing no distinctive (non-type) token
-    // with the query is not that place — drop it so the caller can fall
-    // back instead of pinning a random same-type shop.
-    if (distinctiveTokens.size > 0) {
-      const hitTokens = landmarkTokens(`${name} ${address}`);
-      if (![...distinctiveTokens].some((t) => hitTokens.has(t))) return null;
+
+    // Name gate: Google always returns *something* fuzzy. When the buyer named
+    // a specific place in the same script, require at least one fuzzy match on
+    // a distinctive token so invented/unmatched queries fail cleanly to manual pin.
+    if (distinctiveTokens.size > 0 && !isCrossScript) {
+      let maxDistinctiveMatch = 0;
+      for (const dt of distinctiveTokens) {
+        maxDistinctiveMatch = Math.max(maxDistinctiveMatch, fuzzyTokenMatch(dt, allHitTokens));
+      }
+      if (maxDistinctiveMatch < 0.8) return null;
     }
-    const score = Math.round(Math.max(0.36, Math.min(0.99, 0.45 + relevance * 0.25 + tokenScore * 0.2 + geoBoost)) * 1000) / 1000;
+
+    const precisionBoost =
+      precision === "exact_poi"
+        ? 0.1
+        : precision === "street"
+          ? 0.06
+          : precision === "neighborhood"
+            ? -0.12
+            : -0.22;
+
+    const allNameTokensMatched =
+      queryTokens.size > 0 &&
+      !isCrossScript &&
+      [...queryTokens].every((qt) => fuzzyTokenMatch(qt, nameTokens) >= 0.85);
+    const exactNameBonus = allNameTokensMatched ? 0.08 : 0;
+
+    const distanceKm = opts.anchor ? haversineKm({ lat, lng }, opts.anchor) : null;
+    const geoBoost = distanceKm !== null ? geoBoostForDistance(distanceKm) : 0;
+
+    // When the buyer explicitly stated a delegation/neighborhood (e.g. "Ennasr 2"),
+    // strongly prefer branches inside that delegation over branches in another suburb.
+    let delegationBoost = 0;
+    if (targetDelNorm) {
+      const hitDelNorm = admin.delegation ? stripDiacritics(admin.delegation.toLowerCase()) : null;
+      const addrNorm = stripDiacritics(`${name} ${address}`.toLowerCase());
+      if (hitDelNorm === targetDelNorm || addrNorm.includes(targetDelNorm)) {
+        delegationBoost = 0.18;
+      } else if (hitDelNorm && hitDelNorm !== targetDelNorm) {
+        delegationBoost = -0.14;
+      }
+    }
+
+    const rawScore =
+      0.34 + relevance * 0.22 + tokenScore * 0.32 + exactNameBonus + precisionBoost + geoBoost + delegationBoost;
+    const score = Math.round(Math.max(0.36, Math.min(0.99, rawScore)) * 1000) / 1000;
+
     const candidate: LandmarkCandidate = {
       id: place.id ? `google-${place.id}` : `google-${lat.toFixed(4)}:${lng.toFixed(4)}`,
+      placeId: place.id ?? null,
       name,
-      governorate: detected?.governorate ?? fallback.governorate ?? null,
-      delegation: detected?.delegation ?? fallback.delegation ?? null,
+      formattedAddress: address || null,
+      governorate: admin.governorate ?? fallback.governorate ?? null,
+      delegation: admin.delegation ?? fallback.delegation ?? null,
       lat,
       lng,
       score,
+      precision,
+      viewport: normalizePlaceViewport(place.viewport),
       source: "google",
     };
-    const distanceKm = opts.anchor ? haversineKm({ lat, lng }, opts.anchor) : null;
     return { candidate, index: i, distanceKm };
   });
+
   const kept = scored.filter(
     (s): s is { candidate: LandmarkCandidate; index: number; distanceKm: number | null } => s !== null,
   );
-  // With a city anchor, nearest credible match wins (the buyer's café is the
-  // one in their city, not a famous same-named branch across town); score
-  // only breaks ties. Without an anchor, Google relevance rules via score.
+
+  // Composite score leads so an exact place match in a suburb beats a weak
+  // nearby hit; proximity only breaks razor-close ties within 0.025 score.
   kept.sort((a, b) => {
+    const scoreDiff = b.candidate.score - a.candidate.score;
+    if (Math.abs(scoreDiff) > 0.025) return scoreDiff;
     if (a.distanceKm !== null && b.distanceKm !== null && Math.abs(a.distanceKm - b.distanceKm) > 0.5) {
       return a.distanceKm - b.distanceKm;
     }
-    return b.candidate.score - a.candidate.score || a.index - b.index;
+    return scoreDiff || a.index - b.index;
   });
+
   return kept.slice(0, 5).map((s) => s.candidate);
 }
 
+const GOOGLE_INCLUDED_TYPE_MAP: Record<string, string> = {
+  pharmacy: "pharmacy",
+  cafe: "cafe",
+  restaurant: "restaurant",
+  mosque: "mosque",
+  school: "school",
+  university: "university",
+  hospital: "hospital",
+  supermarket: "supermarket",
+  mall: "shopping_mall",
+  post_office: "post_office",
+  bank: "bank",
+  hotel: "hotel",
+};
+
 const googleCache = new Map<string, { expiresAt: number; candidates: LandmarkCandidate[] }>();
 const GOOGLE_TTL_MS = 10 * 60 * 1000;
+const GOOGLE_MAX_CACHE = 250;
 
 /**
  * Google Maps place search for the place a buyer describes (Places API (New)
- * text search, Tunisia-biased). Server-only key; returns [] when no key is
- * configured, in replay mode (cassettes must stay deterministic), or on any
- * Google failure — callers then fall back to OpenStreetMap, so a Google
- * outage can never break an address turn.
+ * `places:searchText`, Tunisia-biased).
+ * Docs: https://developers.google.com/maps/documentation/places/web-service/text-search?utm_campaign=gmp_git_agentskills_v1
+ * Server-only key; returns [] when no key is configured, in replay mode, or on
+ * any Google failure.
  */
 export async function searchGooglePlaces(req: {
   queries: string[];
   governorate?: string | null;
   delegation?: string | null;
+  category?: string | null;
+  anchorOverride?: LatLng | null;
 }): Promise<LandmarkCandidate[]> {
   const env = getServerEnv();
   const apiKey = env.GOOGLE_PLACES_API_KEY ?? env.GOOGLE_MAPS_API_KEY;
   if (!apiKey || env.AI_MODE === "replay") return [];
 
-  const anchor = localityPoint(req.delegation, req.governorate) ?? governoratePoint(req.governorate);
-  const area = req.delegation ?? req.governorate ?? "Tunisie";
+  const queryLoc = lookupLocality(req.queries.join(" "));
+  const effectiveDel = req.delegation ?? queryLoc?.delegation ?? null;
+  const effectiveGov = req.governorate ?? queryLoc?.governorate ?? null;
+  const anchor =
+    req.anchorOverride ??
+    localityPoint(effectiveDel, effectiveGov) ??
+    governoratePoint(effectiveGov);
+  const biasRadiusMeters = effectiveDel ? 3_500 : 20_000;
+  const includedType = req.category ? GOOGLE_INCLUDED_TYPE_MAP[req.category] : undefined;
 
-  // Merge up to 3 query variants (French / Arabic / raw) instead of taking
-  // the first non-empty answer: code re-ranks the merged set by distance to
-  // the buyer's city anchor, so the nearest credible place wins.
   const jobs = req.queries
     .map((q) => q.trim())
     .filter(Boolean)
     .slice(0, 3)
     .map(async (query): Promise<LandmarkCandidate[]> => {
-      const textQuery = query.toLowerCase().includes(area.toLowerCase()) ? query : `${query}, ${area}, Tunisie`;
-      const cacheKey = textQuery.toLowerCase();
+      const qLoc = lookupLocality(query);
+      const qLower = stripDiacritics(query.toLowerCase());
+      const hasEffectiveDel = Boolean(
+        effectiveDel && qLower.includes(stripDiacritics(effectiveDel.toLowerCase())),
+      );
+      const hasDistinctQueryDel = Boolean(qLoc?.delegation);
+      const hasEffectiveGov = Boolean(
+        effectiveGov && qLower.includes(stripDiacritics(effectiveGov.toLowerCase())),
+      );
+      const areaParts = [
+        !hasEffectiveDel && !hasDistinctQueryDel ? effectiveDel : null,
+        !hasEffectiveGov && !qLoc ? effectiveGov : null,
+      ].filter(Boolean);
+      const textQuery =
+        areaParts.length > 0
+          ? `${query}, ${areaParts.join(", ")}, Tunisie`
+          : /\btunisi[ea]\b|تونس/i.test(query)
+            ? query
+            : `${query}, Tunisie`;
+
+      const cacheKey = `${textQuery.toLowerCase()}|${includedType ?? ""}|${anchor ? `${anchor.lat.toFixed(2)},${anchor.lng.toFixed(2)}` : ""}`;
       const cached = googleCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) return cached.candidates;
+
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 4_000);
       try {
@@ -738,20 +985,22 @@ export async function searchGooglePlaces(req: {
           headers: {
             "Content-Type": "application/json",
             "X-Goog-Api-Key": apiKey,
-            "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress,places.location",
+            "X-Goog-FieldMask":
+              "places.id,places.displayName,places.formattedAddress,places.shortFormattedAddress,places.location,places.viewport,places.types,places.primaryType,places.addressComponents",
+            "X-Goog-Maps-Solution-ID": GMP_SOLUTION_ID,
           },
           body: JSON.stringify({
             textQuery,
             regionCode: "TN",
             languageCode: "fr",
-            // Recall first (10 hits), then code keeps the 5 nearest ranked.
-            maxResultCount: 10,
+            pageSize: 10,
+            ...(includedType ? { includedType, strictTypeFiltering: false } : {}),
             ...(anchor
               ? {
                   locationBias: {
                     circle: {
                       center: { latitude: anchor.lat, longitude: anchor.lng },
-                      radius: 20_000,
+                      radius: biasRadiusMeters,
                     },
                   },
                 }
@@ -760,15 +1009,18 @@ export async function searchGooglePlaces(req: {
           signal: controller.signal,
         });
         if (!response.ok) {
-          // Never break the turn, but leave the reason in the server log
-          // (e.g. 403 when Places API (New) is not enabled on the project).
           console.error(`[landmarks] Google Places search failed: HTTP ${response.status}`);
           return [];
         }
-        const candidates = parseGooglePlacesResponse(await response.json().catch(() => null), req, {
-          anchor,
-          query,
-        });
+        const candidates = parseGooglePlacesResponse(
+          await response.json().catch(() => null),
+          { governorate: effectiveGov, delegation: effectiveDel },
+          { anchor, query },
+        );
+        if (googleCache.size >= GOOGLE_MAX_CACHE) {
+          const oldest = googleCache.keys().next().value;
+          if (oldest !== undefined) googleCache.delete(oldest);
+        }
         googleCache.set(cacheKey, { expiresAt: Date.now() + GOOGLE_TTL_MS, candidates });
         return candidates;
       } catch {
@@ -780,9 +1032,12 @@ export async function searchGooglePlaces(req: {
 
   const lists = await Promise.all(jobs);
   const merged = dedupeLandmarkCandidates(lists.flat());
-  if (anchor) {
-    merged.sort((a, b) => haversineKm(a, anchor) - haversineKm(b, anchor) || b.score - a.score);
-  }
+  merged.sort((a, b) => {
+    const scoreDiff = b.score - a.score;
+    if (Math.abs(scoreDiff) > 0.025) return scoreDiff;
+    if (anchor) return haversineKm(a, anchor) - haversineKm(b, anchor);
+    return scoreDiff;
+  });
   return merged.slice(0, 5);
 }
 

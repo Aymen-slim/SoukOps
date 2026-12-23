@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Inbox01, PauseCircle, PlayCircle, Send01 } from "@untitledui/icons";
 import { usePoll } from "@/app/dashboard/use-poll";
+import { useReplyDrafts } from "@/app/dashboard/use-reply-drafts";
 import { Badge } from "@/components/base/badges/badges";
 import { Button } from "@/components/base/buttons/button";
 import { TextArea } from "@/components/base/textarea/textarea";
@@ -12,11 +13,16 @@ import { formatMillimesForChat } from "@/lib/domain/pricing";
 
 interface InboxConversationSummary {
   id: string;
+  sendIssue: string | null;
+  deliveryStatus: string | null;
   channel: string;
   aiPaused: boolean;
   clientName: string | null;
   phone: string | null;
   matchedServiceTitle: string | null;
+  leadScore?: number | null;
+  leadStage?: string | null;
+  conversationPosture?: string | null;
   updatedAt: string;
   lastMessage: string | null;
   lastDirection: string | null;
@@ -54,6 +60,7 @@ interface InboxThreadDetail {
   messages: Array<{
     id: string;
     direction: "in" | "out";
+    deliveryStatus: string | null;
     kind: string;
     body: string | null;
     created_at: string;
@@ -87,8 +94,7 @@ export default function ProInboxPage() {
     3_000,
   );
 
-  const [replyText, setReplyText] = useState("");
-  const [sending, setSending] = useState(false);
+  const draft = useReplyDrafts(activeId);
   const [toggling, setToggling] = useState(false);
   const [actionErr, setActionErr] = useState<string | null>(null);
 
@@ -96,24 +102,8 @@ export default function ProInboxPage() {
   const aiPaused = thread?.conversation.ai_paused ?? activeSummary?.aiPaused ?? false;
 
   async function sendReply() {
-    if (!activeId || !replyText.trim()) return;
-    setSending(true);
-    setActionErr(null);
-    try {
-      const res = await fetch("/api/pro/inbox", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversationId: activeId, action: "reply", text: replyText.trim() }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as { error?: string } | null;
-        setActionErr(body?.error ?? "Could not send reply.");
-        return;
-      }
-      setReplyText("");
+    if (activeId && await draft.send("/api/pro/inbox", { conversationId: activeId, action: "reply" })) {
       await Promise.all([reloadThread(), reloadList()]);
-    } finally {
-      setSending(false);
     }
   }
 
@@ -132,19 +122,18 @@ export default function ProInboxPage() {
       });
       if (res.ok) {
         await Promise.all([reloadThread(), reloadList()]);
-      }
+      } else setActionErr("Couldn’t change AI status.");
+    } catch {
+      setActionErr("Couldn’t confirm AI status. Check the conversation.");
     } finally {
       setToggling(false);
     }
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <div className="border-b border-[#E4E4E7] pb-5">
-        <p className="font-mono text-[11px] font-medium uppercase tracking-[0.1em] text-[#52525B]">
-          Inbox &amp; Takeover
-        </p>
-        <h1 className="mt-1.5 text-2xl font-medium tracking-[-0.03em] text-[#09090B] sm:text-3xl">
+    <div className="flex flex-col gap-5">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-[-0.025em] text-[#09090B] sm:text-[1.75rem]">
           Style-Cloned DM Conversations
         </h1>
         <p className="mt-1 text-sm text-[#52525B]">
@@ -155,13 +144,13 @@ export default function ProInboxPage() {
       {listErr ? <Alert color="error">{listErr}</Alert> : null}
       {actionErr ? <Alert color="error">{actionErr}</Alert> : null}
 
-      <div className="grid gap-5 lg:grid-cols-[340px_minmax(0,1fr)]">
+      <div className="grid gap-5 lg:grid-cols-[330px_minmax(0,1fr)]">
         {/* Conversation List */}
         <Card className="h-fit">
-          <CardHeader>
+          <CardHeader className="border-b border-[#EFEFF1]">
             <CardTitle className="flex items-center justify-between text-base">
               <span className="flex items-center gap-2">
-                <Inbox01 className="size-4 text-brand-secondary" aria-hidden="true" />
+                <Inbox01 className="size-4 text-zinc-800" aria-hidden="true" />
                 Threads
               </span>
               <span className="font-mono text-xs tabular-nums text-[#71717A]">
@@ -169,10 +158,10 @@ export default function ProInboxPage() {
               </span>
             </CardTitle>
           </CardHeader>
-          <CardContent className="flex flex-col divide-y divide-[#E4E4E7] p-0">
+          <CardContent className="flex flex-col divide-y divide-[#EFEFF1] p-0">
             {conversations.length === 0 ? (
-              <p className="p-4 text-sm text-[#52525B]">
-                No DM threads yet. Test a live conversation from the <strong>Live DM demo</strong> button in the sidebar.
+              <p className="p-5 text-sm text-[#52525B]">
+                No DM threads yet. Test a live conversation from the <strong>Live DM Demo</strong> button in the top bar.
               </p>
             ) : (
               conversations.map((conv) => {
@@ -183,7 +172,7 @@ export default function ProInboxPage() {
                     type="button"
                     onClick={() => setSelectedId(conv.id)}
                     className={`flex w-full cursor-pointer flex-col gap-1.5 px-4 py-3.5 text-left transition-colors ${
-                      selected ? "bg-[#F4F4F5]" : "bg-white hover:bg-[#FAFAF9]"
+                      selected ? "bg-zinc-100" : "bg-white hover:bg-[#F8F8F7]"
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -191,6 +180,15 @@ export default function ProInboxPage() {
                         {conv.clientName ?? conv.phone ?? "New Client"}
                       </span>
                       <div className="flex shrink-0 items-center gap-1">
+                        {conv.leadStage === "hot" || conv.leadStage === "booked" ? (
+                          <Badge
+                            color={conv.leadStage === "booked" ? "success" : "error"}
+                            size="sm"
+                            className="font-mono text-[10px] uppercase"
+                          >
+                            {conv.leadStage}
+                          </Badge>
+                        ) : null}
                         {conv.unreadAlert ? (
                           <Badge color="error" size="sm" className="font-mono text-[10px] uppercase">
                             {conv.unreadAlert.severity}
@@ -206,13 +204,14 @@ export default function ProInboxPage() {
                       </div>
                     </div>
                     {conv.matchedServiceTitle ? (
-                      <p className="truncate font-mono text-[11px] text-[#15704C]">
+                      <p className="truncate font-mono text-[11px] text-zinc-700">
                         {conv.matchedServiceTitle}
                       </p>
                     ) : null}
                     <p className="line-clamp-2 text-xs text-[#52525B]" dir="auto">
                       {conv.lastMessage ?? "No messages yet"}
                     </p>
+                      {(conv.sendIssue || conv.deliveryStatus === "failed") && <Badge color="error" size="sm">Check delivery</Badge>}
                   </button>
                 );
               })
@@ -270,7 +269,7 @@ export default function ProInboxPage() {
                   </div>
                   <div className="flex items-center gap-2">
                     {thread.inquiry.budget_millimes != null ? (
-                      <span className="font-mono font-semibold tabular-nums text-[#15704C]">
+                      <span className="font-mono font-semibold tabular-nums text-zinc-700">
                         {formatMillimesForChat(thread.inquiry.budget_millimes)}
                       </span>
                     ) : null}
@@ -282,16 +281,16 @@ export default function ProInboxPage() {
               ) : null}
 
               {/* Message Feed */}
-              <CardContent className="flex max-h-[380px] flex-1 flex-col gap-3 overflow-y-auto bg-[#FAFAF9] p-5">
+              <CardContent className="flex max-h-[380px] flex-1 flex-col gap-3 overflow-y-auto bg-[#F8F8F7] p-5">
                 {(thread?.messages ?? []).map((msg) => {
                   const isClient = msg.direction === "in";
                   return (
                     <div
                       key={msg.id}
-                      className={`max-w-[82%] border px-3.5 py-2.5 text-sm ${
+                      className={`max-w-[82%] rounded-2xl border px-4 py-2.5 text-sm shadow-[0_1px_2px_rgba(9,9,11,0.03)] ${
                         isClient
                           ? "self-start border-[#E4E4E7] bg-white text-[#09090B]"
-                          : "self-end border-[#1D1E1A] bg-[#1D1E1A] text-white"
+                          : "self-end border-zinc-800 bg-zinc-800 text-white"
                       }`}
                     >
                       <p dir="auto" className="whitespace-pre-wrap leading-relaxed">
@@ -299,9 +298,10 @@ export default function ProInboxPage() {
                       </p>
                       <p
                         className={`mt-1.5 text-right font-mono text-[10px] tabular-nums ${
-                          isClient ? "text-[#71717A]" : "text-white/70"
+                          isClient ? "text-[#71717A]" : "text-white/75"
                         }`}
                       >
+                        {msg.deliveryStatus && <span className="mr-2 capitalize">{msg.deliveryStatus}</span>}
                         {new Date(msg.created_at).toLocaleTimeString([], {
                           hour: "2-digit",
                           minute: "2-digit",
@@ -313,13 +313,14 @@ export default function ProInboxPage() {
               </CardContent>
 
               {/* Direct Human Composer */}
-              <div className="flex flex-col gap-2.5 border-t border-[#E4E4E7] bg-white p-4">
+              <div className="flex flex-col gap-2.5 border-t border-[#EFEFF1] bg-white p-4">
+                {(draft.error || activeSummary?.sendIssue) && <Alert color="error">{draft.error ?? activeSummary?.sendIssue}</Alert>}
                 <TextArea
                   label="Reply directly as yourself"
-                  placeholder="Write a reply in Derja, French, Arabic, or English..."
+                  placeholder="Write a reply in Derja, French, Arabic, or English…"
                   rows={2}
-                  value={replyText}
-                  onChange={setReplyText}
+                  value={draft.text}
+                  onChange={value => { setSelectedId(activeId); draft.change(value); }}
                   textAreaClassName="dir-auto"
                 />
                 <div className="flex items-center justify-between gap-2">
@@ -330,12 +331,12 @@ export default function ProInboxPage() {
                   </span>
                   <Button
                     size="sm"
-                    color="primary"
+                    color="pro"
                     iconLeading={Send01}
-                    isDisabled={sending || !replyText.trim()}
+                    isDisabled={draft.sending || !draft.text.trim()}
                     onClick={() => void sendReply()}
                   >
-                    {sending ? "Sending…" : "Send Reply"}
+                    {draft.sending ? "Sending…" : "Send Reply"}
                   </Button>
                 </div>
               </div>

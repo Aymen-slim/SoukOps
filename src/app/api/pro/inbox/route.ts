@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { channelAdapter } from "@/lib/channels";
+import { latestIssue, messageStatus, recentSendIssues } from "@/lib/channels/delivery";
 import { parseUuid } from "@/lib/dashboard/guard";
 import { logEvent } from "@/lib/pipeline/events";
 import { requireProMerchant } from "@/lib/pro/guard";
@@ -48,9 +49,9 @@ export async function GET(request: Request) {
     const [{ data: msgs }, { data: inquiry }, { data: customer }] = await Promise.all([
       supabase
         .from("messages")
-        .select("id, direction, kind, body, media_path, created_at")
+        .select("*")
         .eq("conversation_id", selectedId)
-        .order("created_at", { ascending: true })
+        .order("created_at", { ascending: false })
         .limit(150),
       supabase
         .from("service_inquiries")
@@ -66,7 +67,10 @@ export async function GET(request: Request) {
       conversation: conv,
       customer,
       inquiry,
-      messages: msgs ?? [],
+      messages: (msgs ?? []).reverse().map(msg => ({
+        id: msg.id, direction: msg.direction, kind: msg.kind, body: msg.body,
+        media_path: msg.media_path, created_at: msg.created_at, deliveryStatus: messageStatus(msg),
+      })),
     });
   }
 
@@ -90,15 +94,16 @@ export async function GET(request: Request) {
     ),
   ];
 
-  const [{ data: customers }, { data: messages }, { data: inquiries }, { data: alerts }] =
+  const [issues, { data: customers }, { data: messages }, { data: inquiries }, { data: alerts }] =
     await Promise.all([
+      recentSendIssues(supabase, ids),
       customerIds.length
         ? supabase.from("customers").select("id, name, phone").in("id", customerIds)
         : Promise.resolve({ data: [] as Array<{ id: string; name: string | null; phone: string | null }> }),
       ids.length
         ? supabase
             .from("messages")
-            .select("conversation_id, body, direction, kind, created_at")
+            .select("*")
             .in("conversation_id", ids)
             .order("created_at", { ascending: false })
             .limit(200)
@@ -142,6 +147,8 @@ export async function GET(request: Request) {
     return {
       id: cid,
       channel: String(conv.channel ?? "simulator"),
+      sendIssue: latestIssue(issues.get(cid), last?.created_at),
+      deliveryStatus: messageStatus(last),
       aiPaused: Boolean(conv.ai_paused),
       clientName:
         (typeof slots.clientName === "string" && slots.clientName) ||
@@ -153,6 +160,10 @@ export async function GET(request: Request) {
         null,
       matchedServiceTitle:
         typeof slots.matchedServiceTitle === "string" ? slots.matchedServiceTitle : null,
+      leadScore: typeof slots.leadScore === "number" ? slots.leadScore : null,
+      leadStage: typeof slots.leadStage === "string" ? slots.leadStage : null,
+      conversationPosture:
+        typeof slots.conversationPosture === "string" ? slots.conversationPosture : null,
       updatedAt: String(conv.updated_at),
       lastMessage: previewBody(last?.kind, last?.body ?? null),
       lastDirection: last?.direction ?? null,
@@ -206,17 +217,20 @@ export async function POST(request: Request) {
     if (!text?.trim()) {
       return NextResponse.json({ error: "Reply text is required" }, { status: 400 });
     }
-    await channelAdapter.sendText(conversationId, text.trim());
-    await logEvent(conversationId, "pro.human.reply", {});
-    return NextResponse.json({ ok: true, action: "reply" });
+    const result = await channelAdapter.sendText(conversationId, text.trim(), { staffMerchantId: merchant.id });
+    if (!result.ok) return NextResponse.json(result, { status: result.status === "expired" ? 409 : 502 });
+    await logEvent(conversationId, "pro.human.reply", { status: result.status });
+    return NextResponse.json({ ...result, action });
   }
 
   const aiPaused = action === "pause";
-  await supabase
+  const { data: updated, error } = await supabase
     .from("conversations")
     .update({ ai_paused: aiPaused })
     .eq("id", conversationId)
-    .eq("merchant_id", merchant.id);
+    .eq("merchant_id", merchant.id)
+    .select("id").maybeSingle();
+  if (error || !updated) return NextResponse.json({ error: "Couldn’t change AI status." }, { status: 503 });
   await logEvent(conversationId, aiPaused ? "pro.ai.paused" : "pro.ai.resumed", {});
 
   return NextResponse.json({ ok: true, action, aiPaused });
