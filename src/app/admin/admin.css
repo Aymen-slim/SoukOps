@@ -344,6 +344,7 @@
     max-width: none;
   }
   & table {
+    color: var(--ink);
     border-spacing: 0;
     width: 100%;
     white-space: nowrap;
@@ -352,6 +353,7 @@
   }
   & th,
   & td {
+    color: var(--ink);
     border-bottom: 1px solid var(--line);
     padding: 14px 12px;
   }
