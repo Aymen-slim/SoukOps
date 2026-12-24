@@ -1,571 +1,362 @@
 import { getServerEnv } from "@/lib/env";
-import type { ProCategory, WorkspaceMode } from "@/lib/pro/types";
-import type { createAdminClient } from "@/lib/supabase/admin";
-import {
-  classifyAiEventBucket,
-  computeAiCallCostMicros,
-  usdMicrosToTndMillimes,
-} from "./cost-pricing";
 import { isAdminEmail } from "./guard";
-
-type AdminDb = ReturnType<typeof createAdminClient>;
-
-export type AdminRange = "7d" | "30d" | "all";
-
-export interface AdminUserSummary {
-  merchantId: string;
-  userId: string | null;
-  email: string | null;
-  name: string;
-  slug: string | null;
-  workspaceMode: WorkspaceMode;
-  proCategory: ProCategory | null;
-  isSandbox: boolean;
-  isAdmin: boolean;
-  accountStatus: "active" | "suspended";
-  aiSuspended: boolean;
-  suspendedAt: string | null;
-  suspendedReason: string | null;
-  createdAt: string;
-  lastSignInAt: string | null;
-  channels: string[];
-  usage: {
-    aiCalls: number;
-    llmCalls: number;
-    asrCalls: number;
-    visionCalls: number;
-    embedCalls: number;
-    imageCalls: number;
-    inputTokens: number;
-    outputTokens: number;
-    costUsdMicros: number;
-    costTndMillimes: number;
-    conversations: number;
-    messages: number;
-    orders: number;
-    products: number;
-    gmvMillimes: number;
-  };
-}
-
-export interface AdminAuditLogRow {
+import type { createAdminClient } from "@/lib/supabase/admin";
+import { computeAiCallCostMicros, classifyAiEventBucket } from "./cost-pricing";
+import {
+  type Account,
+  type Bill,
+  type Filters,
+  filters,
+  period,
+  dateKey,
+  selectAccounts,
+  defaults,
+} from "./console";
+export type Db = ReturnType<typeof createAdminClient>;
+type Row = Record<string, string>;
+type Point = {
+  provider: string;
+  model: string;
+  task: string;
+  calls: number;
+  cost: number;
+  flat: number;
+  tokens: number;
+  errors: number;
+  unassigned: number;
+  demo: number;
+};
+export type Diagnostic = { when: string; step: string; provider: string; latency: number | null; ok: boolean };
+export type Audit = {
   id: string;
-  admin_user_id: string | null;
+  created_at: string;
   admin_email: string;
   action: string;
-  target_merchant_id: string | null;
-  target_user_id: string | null;
-  target_email: string | null;
-  target_name: string | null;
-  reason: string | null;
-  detail: Record<string, unknown>;
-  created_at: string;
-}
+  target_name: string;
+  outcome?: string;
+  target_merchant_id: string;
+};
+export type Report = Awaited<ReturnType<typeof report>>;
 
-export interface AdminOverviewPayload {
-  range: AdminRange;
-  usdToTndRate: number;
-  totals: {
-    totalAccounts: number;
-    ecommerceAccounts: number;
-    proAccounts: number;
-    sandboxAccounts: number;
-    activeAccounts: number;
-    aiPausedAccounts: number;
-    suspendedAccounts: number;
-    aiCalls: number;
-    inputTokens: number;
-    outputTokens: number;
-    costUsdMicros: number;
-    costTndMillimes: number;
-    orders: number;
-    messages: number;
-    gmvMillimes: number;
-  };
-  costByProvider: Array<{
-    provider: string;
-    calls: number;
-    costUsdMicros: number;
-    costTndMillimes: number;
-  }>;
-  costByBucket: Array<{
-    bucket: string;
-    calls: number;
-    costUsdMicros: number;
-  }>;
-  users: AdminUserSummary[];
-  auditLogs: AdminAuditLogRow[];
-}
-
-export interface AdminUserDetailPayload {
-  user: AdminUserSummary;
-  modelBreakdown: Array<{
-    provider: string;
-    model: string;
-    calls: number;
-    inputTokens: number;
-    outputTokens: number;
-    costUsdMicros: number;
-    costTndMillimes: number;
-  }>;
-  recentEvents: Array<{
-    id: string;
-    kind: string;
-    provider: string | null;
-    model: string | null;
-    latencyMs: number | null;
-    ok: boolean;
-    inputTokens: number | null;
-    outputTokens: number | null;
-    costUsdMicros: number;
-    createdAt: string;
-  }>;
-}
-
-export function parseAdminRange(raw: string | null | undefined): AdminRange {
-  if (raw === "7d" || raw === "30d" || raw === "all") return raw;
-  return "30d";
-}
-
-function rangeCutoffIso(range: AdminRange): string | null {
-  if (range === "all") return null;
-  const days = range === "7d" ? 7 : 30;
-  return new Date(Date.now() - days * 86_400_000).toISOString();
-}
-
-async function listAllAuthUsers(
-  supabase: AdminDb,
-): Promise<Map<string, { email: string | null; lastSignInAt: string | null; bannedUntil: string | null }>> {
-  const map = new Map<string, { email: string | null; lastSignInAt: string | null; bannedUntil: string | null }>();
-  try {
-    let page = 1;
-    while (page <= 5) {
-      const { data, error } = await supabase.auth.admin.listUsers({ page, perPage: 200 });
-      if (error || !data?.users?.length) break;
-      for (const u of data.users) {
-        map.set(u.id, {
-          email: u.email ?? null,
-          lastSignInAt: u.last_sign_in_at ?? null,
-          bannedUntil: (u as { banned_until?: string | null }).banned_until ?? null,
-        });
-      }
-      if (data.users.length < 200) break;
-      page += 1;
+// Fetch only non-content fields. Stable ordering avoids repeating rows at a page boundary.
+async function rows(
+  db: Db,
+  table: string,
+  fields: string,
+  options: { start?: string; end?: string; optional?: boolean; key?: string } = {},
+) {
+  const result: Row[] = [];
+  for (let i = 0; ;) {
+    let q = db
+      .from(table)
+      .select(fields, { count: "exact" })
+      .order(options.key ?? "id");
+    if (table === "property_listings") q = q.order("reference");
+    if (options.start) q = q.gte("created_at", options.start + "T00:00:00+01:00");
+    if (options.end) q = q.lt("created_at", dateKey(Date.parse(options.end) + 86400000) + "T00:00:00+01:00");
+    const { data, error, count } = await q.range(i, i + 999);
+    if (error) {
+      if (options.optional && ["42P01", "PGRST205"].includes(error.code)) return result;
+      throw new Error("Cannot load " + table + " " + error.code);
     }
-  } catch {
-    // Non-fatal if auth admin API is unreachable during offline tests.
+    if (!data?.length) return result;
+    result.push(...(data as unknown as Row[]));
+    i += data.length;
+    if (count !== null && i >= count) return result;
   }
-  return map;
 }
-
-async function fetchMerchants(supabase: AdminDb): Promise<Array<Record<string, unknown>>> {
-  const fullCols =
-    "id, name, slug, owner_user_id, workspace_mode, pro_category, is_sandbox, is_admin, account_status, ai_suspended, suspended_at, suspended_reason, whatsapp_phone_number_id, messenger_page_id, instagram_business_id, created_at";
-  const midCols =
-    "id, name, slug, owner_user_id, workspace_mode, pro_category, is_sandbox, whatsapp_phone_number_id, messenger_page_id, instagram_business_id, created_at";
-  const basicCols = "id, name, created_at";
-
-  for (const cols of [fullCols, midCols, basicCols]) {
-    const res = await supabase.from("merchants").select(cols).order("created_at", { ascending: false }).limit(500);
-    if (!res.error) return (res.data ?? []) as unknown as Array<Record<string, unknown>>;
+async function owners(db: Db) {
+  const result = new Map<string, { email?: string; last_sign_in_at?: string }>();
+  for (let page = 1; ; page++) {
+    const { data, error } = await db.auth.admin.listUsers({ page, perPage: 200 });
+    if (error) throw new Error("Cannot load logins");
+    for (const u of data.users) result.set(u.id, { email: u.email, last_sign_in_at: u.last_sign_in_at });
+    if (data.users.length < 200) return result;
   }
-  return [];
 }
-
-async function fetchAgentEvents(
-  supabase: AdminDb,
-  cutoffIso: string | null,
-): Promise<Array<Record<string, unknown>>> {
-  const richCols =
-    "id, merchant_id, conversation_id, kind, model, provider, latency_ms, ok, input_tokens, output_tokens, cost_usd_micros, created_at";
-  const legacyCols = "id, conversation_id, kind, model, provider, latency_ms, ok, created_at";
-
-  for (const cols of [richCols, legacyCols]) {
-    let q = supabase.from("agent_events").select(cols).order("created_at", { ascending: false }).limit(8000);
-    if (cutoffIso) q = q.gte("created_at", cutoffIso);
-    const res = await q;
-    if (!res.error) return (res.data ?? []) as unknown as Array<Record<string, unknown>>;
-    if (!/merchant_id|input_tokens|output_tokens|cost_usd_micros/i.test(res.error.message)) break;
-  }
-  return [];
-}
-
-export async function loadAdminOverview(
-  supabase: AdminDb,
-  range: AdminRange = "30d",
-): Promise<AdminOverviewPayload> {
-  const usdToTndRate = getServerEnv().USD_TO_TND_RATE || 3.1;
-  const cutoffIso = rangeCutoffIso(range);
-
+export async function report(db: Db, actor: string, f: Filters = defaults, page = 1, focus = "", ids?: string[]) {
+  const rate = getServerEnv().USD_TO_TND_RATE || 3.1;
+  const window = period(f);
+  const { error: probe } = await db.from("admin_recycle").select("merchant_id").limit(1);
+  const ready = !probe;
+  const reviews = ready
+    ? await rows(db, "admin_recovery_reviews", "merchant_id,removed_at,restored_at,dismissed", {
+        key: "merchant_id",
+      })
+    : [];
+  const reviewStart = reviews
+    .filter((r) => !r.dismissed)
+    .map((r) => dateKey(Date.parse(r.removed_at)))
+    .sort()[0];
   const [
-    authUsers,
-    merchantRows,
-    convRes,
-    ordersRes,
-    productsRes,
-    shopifyRes,
-    events,
-    auditRes,
+    merchants,
+    auth,
+    convos,
+    orders,
+    products,
+    listings,
+    appointments,
+    msgs,
+    ai,
+    shopify,
+    bin,
+    history,
+    views,
+    bills,
   ] = await Promise.all([
-    listAllAuthUsers(supabase),
-    fetchMerchants(supabase),
-    supabase.from("conversations").select("id, merchant_id").limit(10_000),
-    (() => {
-      let q = supabase
-        .from("orders")
-        .select("id, merchant_id, status, total_millimes, created_at")
-        .neq("status", "CANCELLED")
-        .limit(5000);
-      if (cutoffIso) q = q.gte("created_at", cutoffIso);
-      return q;
-    })(),
-    supabase.from("products").select("id, merchant_id").limit(5000),
-    supabase.from("shopify_connections").select("merchant_id, mode").limit(500),
-    fetchAgentEvents(supabase, cutoffIso),
-    supabase.from("admin_audit_logs").select("*").order("created_at", { ascending: false }).limit(40),
+    rows(
+      db,
+      "merchants",
+      "id,name,owner_user_id,workspace_mode,pro_category,is_sandbox,is_admin,account_status,ai_suspended,whatsapp_phone_number_id,messenger_page_id,instagram_business_id,created_at" +
+        (ready ? ",admin_revision" : ""),
+    ),
+    owners(db),
+    rows(db, "conversations", "id,merchant_id"),
+    rows(db, "orders", "id,merchant_id,status,total_millimes,created_at"),
+    rows(db, "products", "id,merchant_id"),
+    rows(db, "property_listings", "merchant_id,reference", { key: "merchant_id" }),
+    rows(db, "workspace_calendar_events", "id,merchant_id,event_type,status,start_at,end_at,created_at"),
+    rows(db, "messages", "id,conversation_id,direction,created_at,delivery_status", {
+      start: reviewStart && reviewStart < window.start ? reviewStart : window.start,
+      end: reviewStart ? undefined : window.end,
+    }),
+    rows(
+      db,
+      "agent_events",
+      "id,merchant_id,conversation_id,provider,model,kind,created_at,input_tokens,output_tokens,latency_ms,cost_usd_micros,ok",
+      window,
+    ),
+    rows(db, "shopify_connections", "merchant_id", { key: "merchant_id", optional: true }),
+    ready ? rows(db, "admin_recycle", "merchant_id,expires_at,failure,claimed_at", { key: "merchant_id" }) : [],
+
+    rows(
+      db,
+      "admin_audit_logs",
+      "id,created_at,admin_email,action,target_name,target_merchant_id,outcome:detail->>outcome",
+    ),
+    ready ? db.from("admin_searches").select("id,name,criteria").eq("owner_id", actor).order("name") : null,
+    ready
+      ? rows(db, "admin_bills", "id,provider,scope,from_date,through_date,currency,amount,source,updated_at")
+      : [],
   ]);
-
-  // Count messages per conversation in range
-  const convToMerchant = new Map<string, string>();
-  const convCountByMerchant = new Map<string, number>();
-  for (const row of convRes.data ?? []) {
-    const cid = row.id as string;
-    const mid = row.merchant_id as string;
-    convToMerchant.set(cid, mid);
-    convCountByMerchant.set(mid, (convCountByMerchant.get(mid) ?? 0) + 1);
+  const recycled = new Map(bin.map((b) => [b.merchant_id, b]));
+  const recovering = new Map(reviews.filter((r) => !r.dismissed).map((r) => [r.merchant_id, r]));
+  const accounts = new Map<string, Account>();
+  const shops = new Set(shopify.map((r) => r.merchant_id));
+  for (const m of merchants) {
+    const user = auth.get(m.owner_user_id),
+      deleted = recycled.get(m.id);
+    accounts.set(m.id, {
+      id: m.id,
+      version: Number(m.admin_revision ?? 0),
+      name: m.name,
+      email: user?.email ?? "",
+      joined: m.created_at,
+      login: user?.last_sign_in_at ?? "",
+      type: m.workspace_mode === "pro" ? m.pro_category || "custom" : "shop",
+      role:
+        m.is_admin || isAdminEmail(user?.email) || m.owner_user_id === actor
+          ? "admin"
+          : m.is_sandbox
+            ? "demo"
+            : "regular",
+      state: deleted ? "bin" : m.account_status,
+      paused: Boolean(m.ai_suspended),
+      expires: deleted?.expires_at ?? "",
+      failure: deleted?.failure || (deleted?.claimed_at ? "Cleanup pending" : ""),
+      channels: [
+        m.whatsapp_phone_number_id && "whatsapp",
+        m.instagram_business_id && "instagram",
+        m.messenger_page_id && "messenger",
+        shops.has(m.id) ? "shopify" : "",
+      ].filter(Boolean),
+      messages: 0,
+      orders: 0,
+      bookings: 0,
+      upcoming: 0,
+      open: 0,
+      transit: 0,
+      products: 0,
+      listings: 0,
+      gmv: 0,
+      calls: 0,
+      errors: 0,
+      failed: 0,
+      cost: 0,
+      tokens: 0,
+      missed: 0,
+      conflicts: 0,
+    });
   }
-
-  let msgQuery = supabase.from("messages").select("conversation_id").limit(15_000);
-  if (cutoffIso) msgQuery = msgQuery.gte("created_at", cutoffIso);
-  const msgRes = await msgQuery;
-  const msgCountByMerchant = new Map<string, number>();
-  for (const m of msgRes.data ?? []) {
-    const mid = convToMerchant.get(m.conversation_id as string);
-    if (mid) msgCountByMerchant.set(mid, (msgCountByMerchant.get(mid) ?? 0) + 1);
+  const inPeriod = (d: string) => {
+    const k = dateKey(Date.parse(d));
+    return k >= window.start && k <= window.end;
+  };
+  for (const o of orders) {
+    const u = accounts.get(o.merchant_id);
+    if (!u || o.status === "CANCELLED") continue;
+    if (inPeriod(o.created_at)) {
+      u.orders++;
+      u.gmv += Number(o.total_millimes);
+    }
+    if (["CONFIRMED_BY_BUYER", "APPROVED", "WAYBILL_CREATED", "SHIPPED"].includes(o.status)) u.open++;
+    if (o.status === "SHIPPED") u.transit++;
   }
-
-  const orderCountByMerchant = new Map<string, number>();
-  const gmvByMerchant = new Map<string, number>();
-  for (const o of ordersRes.data ?? []) {
-    const mid = o.merchant_id as string;
-    orderCountByMerchant.set(mid, (orderCountByMerchant.get(mid) ?? 0) + 1);
-    gmvByMerchant.set(mid, (gmvByMerchant.get(mid) ?? 0) + ((o.total_millimes as number) || 0));
+  for (const p of products) {
+    const u = accounts.get(p.merchant_id);
+    if (u) u.products++;
   }
-
-  const productCountByMerchant = new Map<string, number>();
-  for (const p of productsRes.data ?? []) {
-    const mid = p.merchant_id as string;
-    productCountByMerchant.set(mid, (productCountByMerchant.get(mid) ?? 0) + 1);
+  for (const p of listings) {
+    const u = accounts.get(p.merchant_id);
+    if (u) u.listings++;
   }
-
-  const shopifyConnectedSet = new Set<string>();
-  if (!shopifyRes.error) {
-    for (const s of shopifyRes.data ?? []) {
-      shopifyConnectedSet.add(s.merchant_id as string);
+  const lastEnd = new Map<string, number>();
+  for (const e of appointments.sort((a, b) => a.start_at.localeCompare(b.start_at))) {
+    const u = accounts.get(e.merchant_id);
+    if (!u || e.status === "cancelled" || e.event_type === "reminder") continue;
+    const isBooking = !["blocked", "external_google"].includes(e.event_type);
+    if (isBooking && inPeriod(e.created_at)) u.bookings++;
+    if (Date.parse(e.end_at) > Date.now()) {
+      if (isBooking) u.upcoming++;
+      if ((lastEnd.get(u.id) ?? 0) > Date.parse(e.start_at)) u.conflicts++;
+      lastEnd.set(u.id, Math.max(lastEnd.get(u.id) ?? 0, Date.parse(e.end_at)));
     }
   }
-
-  // Per-merchant AI usage & cost accumulation
-  const usageByMerchant = new Map<
+  const ownersByConv = new Map(convos.map((c) => [c.id, c.merchant_id]));
+  const diagnostics: Diagnostic[] = [];
+  const missed = new Set<string>();
+  for (const m of msgs) {
+    const u = accounts.get(ownersByConv.get(m.conversation_id) ?? "");
+    if (!u) continue;
+    const rev = recovering.get(u.id);
+    if (
+      rev &&
+      m.direction === "in" &&
+      m.created_at >= rev.removed_at &&
+      m.created_at <= rev.restored_at &&
+      !missed.has(m.conversation_id)
+    ) {
+      missed.add(m.conversation_id);
+      u.missed++;
+    }
+    if (!inPeriod(m.created_at)) continue;
+    u.messages++;
+    if (m.delivery_status === "failed") {
+      u.failed++;
+      if (focus === u.id)
+        diagnostics.push({ when: m.created_at, provider: "whatsapp", step: "Delivery", ok: false, latency: null });
+    }
+  }
+  const contributors = new Map<
     string,
-    {
-      aiCalls: number;
-      llmCalls: number;
-      asrCalls: number;
-      visionCalls: number;
-      embedCalls: number;
-      imageCalls: number;
-      inputTokens: number;
-      outputTokens: number;
-      costUsdMicros: number;
-    }
+    { provider: string; id: string; name: string; cost: number; calls: number }
   >();
-  const providerTotals = new Map<string, { calls: number; costUsdMicros: number }>();
-  const bucketTotals = new Map<string, { calls: number; costUsdMicros: number }>();
+  const summary = new Map<string, Point>(),
+    daily = new Map<string, number>();
+  for (const e of ai) {
+    const provider = e.provider,
+      model = /^[a-z0-9._:/-]{1,100}$/i.test(e.model ?? "") ? e.model : "unknown",
+      task = classifyAiEventBucket(e.kind, provider);
 
-  for (const ev of events) {
-    const kind = (ev.kind as string | null) ?? "";
-    const provider = (ev.provider as string | null) ?? null;
-    const bucket = classifyAiEventBucket(kind, provider);
-    if (!bucket) continue;
-
-    const mid =
-      (ev.merchant_id as string | null) ??
-      (ev.conversation_id ? (convToMerchant.get(ev.conversation_id as string) ?? null) : null);
-
-    const inTok = typeof ev.input_tokens === "number" ? ev.input_tokens : 0;
-    const outTok = typeof ev.output_tokens === "number" ? ev.output_tokens : 0;
-    const storedCost = typeof ev.cost_usd_micros === "number" ? ev.cost_usd_micros : null;
+    const u = accounts.get(e.merchant_id || ownersByConv.get(e.conversation_id) || "");
+    if (e.kind === "channel.send_issue" && u) {
+      u.failed++;
+      if (focus === u.id)
+        diagnostics.push({
+          when: e.created_at,
+          provider: "Channel",
+          step: "Send issue",
+          ok: false,
+          latency: null,
+        });
+    }
+    if (!provider || !task || !e.model || !/^[a-z0-9_-]{1,40}$/i.test(provider)) continue;
+    const inputTokens = Number(e.input_tokens ?? 0),
+      outputTokens = Number(e.output_tokens ?? 0),
+      tokens = inputTokens + outputTokens;
+    const ok = e.ok !== null ? Boolean(e.ok) : true;
     const cost =
-      storedCost ??
-      computeAiCallCostMicros({
+      e.cost_usd_micros != null
+        ? Number(e.cost_usd_micros)
+        : computeAiCallCostMicros({ provider, model, kind: e.kind, inputTokens, outputTokens, ok });
+    if (u) {
+      u.calls++;
+      u.cost += cost;
+      u.tokens += tokens;
+      if (!ok) u.errors++;
+    }
+    if (focus && u?.id !== focus) continue;
+    if (focus)
+      diagnostics.push({
+        when: e.created_at,
         provider,
-        model: (ev.model as string | null) ?? null,
-        kind,
-        inputTokens: inTok,
-        outputTokens: outTok,
-        ok: ev.ok !== false,
+        step: task,
+        latency: e.latency_ms == null ? null : Number(e.latency_ms),
+        ok,
       });
-
-    const provKey = provider || "other";
-    const pSlot = providerTotals.get(provKey) ?? { calls: 0, costUsdMicros: 0 };
-    pSlot.calls += 1;
-    pSlot.costUsdMicros += cost;
-    providerTotals.set(provKey, pSlot);
-
-    const bSlot = bucketTotals.get(bucket) ?? { calls: 0, costUsdMicros: 0 };
-    bSlot.calls += 1;
-    bSlot.costUsdMicros += cost;
-    bucketTotals.set(bucket, bSlot);
-
-    if (!mid) continue;
-    const u = usageByMerchant.get(mid) ?? {
-      aiCalls: 0,
-      llmCalls: 0,
-      asrCalls: 0,
-      visionCalls: 0,
-      embedCalls: 0,
-      imageCalls: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      costUsdMicros: 0,
+    if (u && !focus) {
+      const key = provider + ":" + u.id;
+      const c = contributors.get(key) ?? { provider, id: u.id, name: u.name, cost: 0, calls: 0 };
+      c.cost += cost;
+      c.calls++;
+      contributors.set(key, c);
+    }
+    const day = dateKey(Date.parse(e.created_at));
+    daily.set(day, (daily.get(day) ?? 0) + cost);
+    const key = JSON.stringify([provider, model, task]);
+    const line = summary.get(key) ?? {
+      provider,
+      model,
+      task,
+      calls: 0,
+      cost: 0,
+      flat: 0,
+      tokens: 0,
+      errors: 0,
+      unassigned: 0,
+      demo: 0,
     };
-    u.aiCalls += 1;
-    if (bucket === "llm") u.llmCalls += 1;
-    else if (bucket === "asr") u.asrCalls += 1;
-    else if (bucket === "vision") u.visionCalls += 1;
-    else if (bucket === "embed") u.embedCalls += 1;
-    else if (bucket === "image") u.imageCalls += 1;
-    u.inputTokens += inTok;
-    u.outputTokens += outTok;
-    u.costUsdMicros += cost;
-    usageByMerchant.set(mid, u);
+    line.calls++;
+    line.cost += cost;
+    line.tokens += tokens;
+    if (!ok) line.errors++;
+    if (!tokens && ok) line.flat++;
+    if (!u) line.unassigned += cost;
+    else if (u.role === "demo") line.demo += cost;
+    summary.set(key, line);
   }
-
-  const users: AdminUserSummary[] = merchantRows.map((m) => {
-    const mid = String(m.id);
-    const ownerUserId = typeof m.owner_user_id === "string" ? m.owner_user_id : null;
-    const authUser = ownerUserId ? authUsers.get(ownerUserId) : undefined;
-    const email = authUser?.email ?? null;
-    const channels: string[] = [];
-    if (m.whatsapp_phone_number_id) channels.push("whatsapp");
-    if (m.instagram_business_id) channels.push("instagram");
-    if (m.messenger_page_id) channels.push("messenger");
-    if (shopifyConnectedSet.has(mid)) channels.push("shopify");
-
-    const ai = usageByMerchant.get(mid) ?? {
-      aiCalls: 0,
-      llmCalls: 0,
-      asrCalls: 0,
-      visionCalls: 0,
-      embedCalls: 0,
-      imageCalls: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      costUsdMicros: 0,
-    };
-
-    const workspaceMode: WorkspaceMode = m.workspace_mode === "pro" ? "pro" : "ecommerce";
-    const proCategory =
-      typeof m.pro_category === "string" ? (m.pro_category as ProCategory) : null;
-
-    return {
-      merchantId: mid,
-      userId: ownerUserId,
-      email,
-      name: String(m.name ?? "Shop"),
-      slug: typeof m.slug === "string" ? m.slug : null,
-      workspaceMode,
-      proCategory,
-      isSandbox: Boolean(m.is_sandbox),
-      isAdmin: Boolean(m.is_admin) || isAdminEmail(email),
-      accountStatus: m.account_status === "suspended" ? "suspended" : "active",
-      aiSuspended: Boolean(m.ai_suspended),
-      suspendedAt: typeof m.suspended_at === "string" ? m.suspended_at : null,
-      suspendedReason: typeof m.suspended_reason === "string" ? m.suspended_reason : null,
-      createdAt: String(m.created_at ?? new Date().toISOString()),
-      lastSignInAt: authUser?.lastSignInAt ?? null,
-      channels,
-      usage: {
-        ...ai,
-        costTndMillimes: usdMicrosToTndMillimes(ai.costUsdMicros, usdToTndRate),
-        conversations: convCountByMerchant.get(mid) ?? 0,
-        messages: msgCountByMerchant.get(mid) ?? 0,
-        orders: orderCountByMerchant.get(mid) ?? 0,
-        products: productCountByMerchant.get(mid) ?? 0,
-        gmvMillimes: gmvByMerchant.get(mid) ?? 0,
-      },
-    };
-  });
-
-  const totalCostUsdMicros = [...providerTotals.values()].reduce((s, p) => s + p.costUsdMicros, 0);
-  const totalAiCalls = [...providerTotals.values()].reduce((s, p) => s + p.calls, 0);
-
+  const all = [...accounts.values()];
+  const matches = ids ? all.filter((u) => ids.includes(u.id)) : selectAccounts(all, f, rate);
+  const size = 15,
+    current = Math.max(1, Math.min(page, Math.ceil(matches.length / size)));
+  const audit = (history as unknown as Audit[])
+    .filter((e) => !focus || e.target_merchant_id === focus)
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
   return {
-    range,
-    usdToTndRate,
-    totals: {
-      totalAccounts: users.length,
-      ecommerceAccounts: users.filter((u) => u.workspaceMode === "ecommerce" && !u.isSandbox).length,
-      proAccounts: users.filter((u) => u.workspaceMode === "pro" && !u.isSandbox).length,
-      sandboxAccounts: users.filter((u) => u.isSandbox).length,
-      activeAccounts: users.filter((u) => u.accountStatus === "active").length,
-      aiPausedAccounts: users.filter((u) => u.aiSuspended && u.accountStatus === "active").length,
-      suspendedAccounts: users.filter((u) => u.accountStatus === "suspended").length,
-      aiCalls: totalAiCalls,
-      inputTokens: users.reduce((s, u) => s + u.usage.inputTokens, 0),
-      outputTokens: users.reduce((s, u) => s + u.usage.outputTokens, 0),
-      costUsdMicros: totalCostUsdMicros,
-      costTndMillimes: usdMicrosToTndMillimes(totalCostUsdMicros, usdToTndRate),
-      orders: users.reduce((s, u) => s + u.usage.orders, 0),
-      messages: users.reduce((s, u) => s + u.usage.messages, 0),
-      gmvMillimes: users.reduce((s, u) => s + u.usage.gmvMillimes, 0),
+    contributors: [...contributors.values()].sort((a, b) => b.cost - a.cost),
+    ready,
+    rate,
+    window,
+    counts: {
+      total: all.length - bin.length,
+      active: all.filter((u) => u.state === "active").length,
+      paused: all.filter((u) => u.state === "active" && u.paused).length,
+      suspended: all.filter((u) => u.state === "suspended").length,
+      bin: bin.length,
     },
-    costByProvider: [...providerTotals.entries()]
-      .map(([provider, v]) => ({
-        provider,
-        calls: v.calls,
-        costUsdMicros: v.costUsdMicros,
-        costTndMillimes: usdMicrosToTndMillimes(v.costUsdMicros, usdToTndRate),
-      }))
-      .sort((a, b) => b.costUsdMicros - a.costUsdMicros),
-    costByBucket: [...bucketTotals.entries()]
-      .map(([bucket, v]) => ({ bucket, calls: v.calls, costUsdMicros: v.costUsdMicros }))
-      .sort((a, b) => b.costUsdMicros - a.costUsdMicros),
-    users,
-    auditLogs: auditRes.error ? [] : ((auditRes.data ?? []) as AdminAuditLogRow[]),
+    users: ids ? matches : matches.slice((current - 1) * size, current * size),
+    size,
+    page: current,
+    total: matches.length,
+    selected: accounts.get(focus) ?? null,
+    audit: audit.slice(0, 200),
+    usage: [...summary.values()].sort((a, b) => b.cost - a.cost),
+    daily: [...daily.entries()].sort(([a], [b]) => a.localeCompare(b)),
+    diagnostics: diagnostics.sort((a, b) => b.when.localeCompare(a.when)).slice(0, 50),
+    views: (views?.data ?? []).flatMap((v) => {
+      const parsed = filters.safeParse(v.criteria);
+      return parsed.success ? [{ id: v.id as string, name: v.name as string, criteria: parsed.data }] : [];
+    }),
+    bills: focus ? [] : (bills as unknown as Bill[]),
   };
-}
-
-export async function loadAdminUserDetail(
-  supabase: AdminDb,
-  merchantId: string,
-  range: AdminRange = "30d",
-): Promise<AdminUserDetailPayload | null> {
-  const overview = await loadAdminOverview(supabase, range);
-  const user = overview.users.find((u) => u.merchantId === merchantId);
-  if (!user) return null;
-
-  const usdToTndRate = overview.usdToTndRate;
-  const cutoffIso = rangeCutoffIso(range);
-
-  const { data: convs } = await supabase
-    .from("conversations")
-    .select("id")
-    .eq("merchant_id", merchantId)
-    .limit(2000);
-  const convIds = (convs ?? []).map((c) => c.id as string);
-
-  const allEvents = await fetchAgentEvents(supabase, cutoffIso);
-  const convSet = new Set(convIds);
-  const userEvents = allEvents.filter(
-    (ev) =>
-      ev.merchant_id === merchantId ||
-      (typeof ev.conversation_id === "string" && convSet.has(ev.conversation_id)),
-  );
-
-  const byModel = new Map<
-    string,
-    { provider: string; model: string; calls: number; inputTokens: number; outputTokens: number; costUsdMicros: number }
-  >();
-
-  const recentEvents: AdminUserDetailPayload["recentEvents"] = [];
-  for (const ev of userEvents) {
-    const kind = (ev.kind as string | null) ?? "";
-    const provider = (ev.provider as string | null) ?? null;
-    const model = (ev.model as string | null) ?? "unknown";
-    const inTok = typeof ev.input_tokens === "number" ? ev.input_tokens : 0;
-    const outTok = typeof ev.output_tokens === "number" ? ev.output_tokens : 0;
-    const cost =
-      typeof ev.cost_usd_micros === "number"
-        ? ev.cost_usd_micros
-        : computeAiCallCostMicros({
-            provider,
-            model,
-            kind,
-            inputTokens: inTok,
-            outputTokens: outTok,
-            ok: ev.ok !== false,
-          });
-
-    if (classifyAiEventBucket(kind, provider)) {
-      const key = `${provider ?? "other"}::${model}`;
-      const slot = byModel.get(key) ?? {
-        provider: provider ?? "other",
-        model,
-        calls: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsdMicros: 0,
-      };
-      slot.calls += 1;
-      slot.inputTokens += inTok;
-      slot.outputTokens += outTok;
-      slot.costUsdMicros += cost;
-      byModel.set(key, slot);
-    }
-
-    if (recentEvents.length < 30) {
-      recentEvents.push({
-        id: String(ev.id),
-        kind,
-        provider,
-        model: (ev.model as string | null) ?? null,
-        latencyMs: typeof ev.latency_ms === "number" ? ev.latency_ms : null,
-        ok: ev.ok !== false,
-        inputTokens: typeof ev.input_tokens === "number" ? ev.input_tokens : null,
-        outputTokens: typeof ev.output_tokens === "number" ? ev.output_tokens : null,
-        costUsdMicros: cost,
-        createdAt: String(ev.created_at ?? ""),
-      });
-    }
-  }
-
-  return {
-    user,
-    modelBreakdown: [...byModel.values()]
-      .map((row) => ({
-        ...row,
-        costTndMillimes: usdMicrosToTndMillimes(row.costUsdMicros, usdToTndRate),
-      }))
-      .sort((a, b) => b.costUsdMicros - a.costUsdMicros),
-    recentEvents,
-  };
-}
-
-export async function recordAdminAuditLog(
-  supabase: AdminDb,
-  entry: {
-    adminUserId: string;
-    adminEmail: string;
-    action:
-      | "pause_ai"
-      | "resume_ai"
-      | "suspend_account"
-      | "reactivate_account"
-      | "delete_account"
-      | "send_password_reset"
-      | "toggle_admin";
-    targetMerchantId?: string | null;
-    targetUserId?: string | null;
-    targetEmail?: string | null;
-    targetName?: string | null;
-    reason?: string | null;
-    detail?: Record<string, unknown>;
-  },
-): Promise<void> {
-  const { error } = await supabase.from("admin_audit_logs").insert({
-    admin_user_id: entry.adminUserId,
-    admin_email: entry.adminEmail,
-    action: entry.action,
-    target_merchant_id: entry.targetMerchantId ?? null,
-    target_user_id: entry.targetUserId ?? null,
-    target_email: entry.targetEmail ?? null,
-    target_name: entry.targetName ?? null,
-    reason: entry.reason ?? null,
-    detail: entry.detail ?? {},
-  });
-  if (error && !/admin_audit_logs|does not exist/i.test(error.message)) {
-    console.warn("[admin] audit log insert failed:", error.message);
-  }
 }

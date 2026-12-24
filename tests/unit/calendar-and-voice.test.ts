@@ -198,6 +198,9 @@ describe("Two-Way Google Calendar Mapping, Pull & Push", () => {
 
     const supabaseStub = {
       from: vi.fn((table: string) => {
+        if (table === "merchants") {
+          return { select: () => ({ eq: () => ({ single: async () => ({ data: { account_status: "active" } }) }) }) };
+        }
         if (table === "workspace_calendar_events" || table === "workspace_calendar_connections") {
           const err = { code: "42P01", message: `relation "${table}" does not exist` };
           return {

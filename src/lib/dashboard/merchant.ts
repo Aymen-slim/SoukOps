@@ -69,6 +69,7 @@ export async function selectMerchantRow(
     const res = await build(cols);
     if (!res.error && res.data) return mapMerchant(res.data as Record<string, unknown>);
     if (!res.error) return null;
+    if (!/column .* does not exist|could not find .*column/i.test(res.error.message)) throw new Error("Workspace lookup unavailable");
   }
   return null;
 }

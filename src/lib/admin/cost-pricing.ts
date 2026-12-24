@@ -180,7 +180,7 @@ export type AiUsageBucket = "llm" | "asr" | "vision" | "embed" | "image";
 
 export function classifyAiEventBucket(kind: string | null | undefined, provider?: string | null): AiUsageBucket | null {
   const k = (kind ?? "").toLowerCase();
-  if (!k) return null;
+  if (!k || (!provider && k.startsWith("pro.")) || ["pro.turn.start", "pro.reply.sent", "pro.calendar.booked", "asr.transcript"].includes(k)) return null;
   if (k.includes("skipped") || k.includes("blocked") || k.startsWith("order.") || k.startsWith("courier.") || k.startsWith("risk.") || k.startsWith("turn.") || k.startsWith("handover")) {
     return null;
   }

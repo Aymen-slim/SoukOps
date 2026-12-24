@@ -1,3 +1,4 @@
+import {getServerEnv} from "@/lib/env"
 import { AsyncLocalStorage } from "node:async_hooks";
 import { computeAiCallCostMicros } from "@/lib/admin/cost-pricing";
 import { createAdminClient, hasAdminConfig } from "@/lib/supabase/admin";
@@ -70,6 +71,7 @@ export function recordTracedTokenUsage(usage: TraceUsage): void {
  */
 export async function trace(event: TraceEvent): Promise<void> {
   const store = aiTraceContext.getStore();
+  if (getServerEnv().AI_MODE === "replay") return;
   const merchantId = event.merchantId ?? store?.merchantId ?? null;
   const inputTokens = event.inputTokens ?? null;
   const outputTokens = event.outputTokens ?? null;
@@ -130,7 +132,7 @@ export async function traced<T>(
     try {
       const result = await call();
       const usage = spanStore.lastUsage;
-      void trace({
+      await trace({
         ...meta,
         merchantId: spanStore.merchantId,
         inputTokens: meta.inputTokens ?? usage?.inputTokens,
@@ -141,7 +143,7 @@ export async function traced<T>(
       return result;
     } catch (err) {
       const usage = spanStore.lastUsage;
-      void trace({
+      await trace({
         ...meta,
         merchantId: spanStore.merchantId,
         inputTokens: meta.inputTokens ?? usage?.inputTokens,

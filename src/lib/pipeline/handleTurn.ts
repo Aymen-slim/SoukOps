@@ -681,12 +681,7 @@ export async function runTurn(conversationId: string): Promise<void> {
             .select("name, workspace_mode, pro_category, account_status, ai_suspended")
             .eq("id", merchantId)
             .maybeSingle();
-          if (!rich.error) return rich;
-          return supabase
-            .from("merchants")
-            .select("name, workspace_mode, pro_category")
-            .eq("id", merchantId)
-            .maybeSingle();
+          return rich;
         })().catch(() => ({ data: null })),
         supabase
           .from("messages")
@@ -703,7 +698,9 @@ export async function runTurn(conversationId: string): Promise<void> {
         account_status?: unknown;
         ai_suspended?: unknown;
       } | null;
-      if (merchantMeta?.account_status === "suspended" || merchantMeta?.ai_suspended === true) {
+      if (!merchantMeta) throw new Error("Cannot verify workspace access");
+      const stopped = merchantMeta.account_status === "suspended" || merchantMeta.ai_suspended === true;
+      if (stopped && !(merchantMeta.workspace_mode === "pro" && merchantMeta.pro_category === "doctor")) {
         await logEvent(conversationId, "turn.blocked_by_admin", {
           reason: merchantMeta.account_status === "suspended" ? "account_suspended" : "ai_suspended",
         });
@@ -717,6 +714,7 @@ export async function runTurn(conversationId: string): Promise<void> {
         const { data: proMessages, error: proMsgError } = messagesResult;
         if (proMsgError) throw new Error(`messages fetch failed: ${proMsgError.message}`);
         await runProTurn(conversationId, {
+          safetyOnly: stopped,
           supabase,
           conversation: conversation as {
             id: string;

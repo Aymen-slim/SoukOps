@@ -141,6 +141,8 @@ export async function getValidGoogleAccessToken(
   supabase: AdminClient,
   merchantId: string,
 ): Promise<{ accessToken: string; calendarId: string } | null> {
+  const access = await supabase.from("merchants").select("account_status").eq("id", merchantId).single();
+  if (access.data?.account_status !== "active") throw new Error("Calendar access paused");
   const conn = await getCalendarConnection(supabase, merchantId);
   if (!conn || !conn.access_token) return null;
 

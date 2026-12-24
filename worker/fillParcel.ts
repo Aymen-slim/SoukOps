@@ -55,6 +55,11 @@ export async function executeCourierJob(page: PortalPage, jobId: string): Promis
   const { data: job } = await supabase.from("courier_jobs").select("id, status, payload").eq("id", jobId).maybeSingle();
   if (!job) throw new Error(`job ${jobId} introuvable`);
 
+  async function verifyAccess(){
+    const {data}=await supabase.from("courier_jobs").select("status,orders!inner(merchants!inner(account_status))").eq("id",jobId).eq("orders.merchants.account_status","active").single()
+    if(!data||data.status==="held") throw new Error("Courier job is on hold")
+  }
+  await verifyAccess()
   if (job.status === "queued") {
     const { data: claimed, error } = await supabase
       .from("courier_jobs")
@@ -108,6 +113,7 @@ export async function executeCourierJob(page: PortalPage, jobId: string): Promis
     throw new Error("confirmation vendeur absente");
   }
 
+  await verifyAccess()
   await page.getByRole("button", { name: "Create parcel" }).click();
   const deadline = Date.now() + 30_000;
   let barcode: string | undefined;

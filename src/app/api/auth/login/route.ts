@@ -61,7 +61,8 @@ export async function POST(request: Request) {
       });
     }
   } catch {
-    // The session is valid even if the workspace row could not be checked.
+    await supabase.auth.signOut({scope:"local"}).catch(()=>undefined)
+    return NextResponse.json({error:"Cannot verify workspace access. Try again."},{status:503})
   }
   clearMerchantSessionCache();
   const redirectTo = workspaceHomePath(workspaceMode);

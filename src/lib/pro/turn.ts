@@ -1674,6 +1674,7 @@ async function upsertProServiceInquiry(
 }
 
 export interface RunProTurnOptions {
+  safetyOnly?: boolean;
   supabase?: AdminClient;
   conversation?: ProConversationRow;
   messages?: ProMessageRow[];
@@ -1721,7 +1722,8 @@ export async function runProTurn(
   const burstCursor = burst[burst.length - 1]!.created_at;
   await logEvent(conversationId, "pro.turn.start", { burstSize: burst.length });
 
-  if (conversation.ai_paused) {
+  const safetyOnly = !!opts?.safetyOnly || !!conversation.ai_paused;
+  if (safetyOnly && opts?.proCategory !== "doctor") {
     await logEvent(conversationId, "turn.skipped", { reason: "ai_paused (professional has taken over)" });
     await supabase.from("conversations").update({ updated_at: burstCursor }).eq("id", conversationId);
     return;
@@ -1747,7 +1749,8 @@ export async function runProTurn(
     loadWorkspaceAiControls(supabase, merchantId).catch(() => DEFAULT_AI_CONTROLS),
   ]);
 
-  if (!profile.auto_reply_enabled) {
+  const skipRoutine = safetyOnly || !profile.auto_reply_enabled;
+  if (skipRoutine && profile.profession_preset !== "doctor") {
     await logEvent(conversationId, "turn.skipped", { reason: "auto_reply_disabled" });
     await supabase.from("conversations").update({ updated_at: burstCursor }).eq("id", conversationId);
     return;
@@ -1889,6 +1892,10 @@ export async function runProTurn(
       return;
     }
 
+    if (skipRoutine) {
+      await supabase.from("conversations").update({ updated_at: burstCursor }).eq("id", conversationId);
+      return;
+    }
     if (detectMedicalDiagnosisOrPrescriptionAsk(combinedText)) {
       const detMatch = matchProServiceDeterministic(combinedText, services);
       const boundaryService = detMatch?.service ?? services[0] ?? null;

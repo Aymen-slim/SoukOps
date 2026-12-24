@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { cookies } from "next/headers";
 import { getServerEnv } from "@/lib/env";
 import { createAdminClient } from "@/lib/supabase/admin";
@@ -10,12 +10,8 @@ export { WORKSPACE_MODE_COOKIE } from "./workspace-routing";
 
 type Admin = ReturnType<typeof createAdminClient>;
 
-const SESSION_CACHE_TTL_MS = 15_000;
-const merchantSessionCache = new Map<string, { merchant: DemoMerchant | null; expiresAt: number }>();
-
-export function clearMerchantSessionCache(): void {
-  merchantSessionCache.clear();
-}
+// Account permissions are checked on each request, including across server instances.
+export function clearMerchantSessionCache(): void {}
 
 function sandboxSecret(): string {
   const secret = getServerEnv().supabaseSecretKey;
@@ -66,21 +62,6 @@ export async function resolveRequestMerchant(): Promise<DemoMerchant | null> {
     return null;
   }
 
-  const cacheKey = createHash("sha256")
-    .update(
-      sbCookies
-        .map((c) => `${c.name}=${c.value}`)
-        .sort()
-        .join("&") + `|sandbox=${sandboxValue}`,
-    )
-    .digest("hex");
-
-  const now = Date.now();
-  const cached = merchantSessionCache.get(cacheKey);
-  if (cached && cached.expiresAt > now) {
-    return cached.merchant;
-  }
-
   const admin = createAdminClient();
   if (sbCookies.length > 0) {
     try {
@@ -92,7 +73,6 @@ export async function resolveRequestMerchant(): Promise<DemoMerchant | null> {
           admin.from("merchants").select(cols).eq("owner_user_id", userId).maybeSingle(),
         );
         if (merchant) {
-          merchantSessionCache.set(cacheKey, { merchant, expiresAt: now + SESSION_CACHE_TTL_MS });
           return merchant;
         }
       }
@@ -103,11 +83,10 @@ export async function resolveRequestMerchant(): Promise<DemoMerchant | null> {
 
   const sandboxId = readSandboxId(sandboxValue);
   if (!sandboxId) {
-    merchantSessionCache.set(cacheKey, { merchant: null, expiresAt: now + SESSION_CACHE_TTL_MS });
     return null;
   }
   const merchant = await shopById(admin, sandboxId, true);
-  merchantSessionCache.set(cacheKey, { merchant, expiresAt: now + SESSION_CACHE_TTL_MS });
+
   return merchant;
 }
 

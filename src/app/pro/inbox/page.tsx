@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Inbox01, PauseCircle, PlayCircle, Send01 } from "@untitledui/icons";
 import { usePoll } from "@/app/dashboard/use-poll";
 import { useReplyDrafts } from "@/app/dashboard/use-reply-drafts";
@@ -87,6 +87,10 @@ export default function ProInboxPage() {
 
   const conversations = listData?.conversations ?? [];
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  useEffect(() => {
+    const open = new URLSearchParams(window.location.search).get("open");
+    if (open && /^[0-9a-f-]{36}$/i.test(open)) setSelectedId(open);
+  }, []);
   const activeId = selectedId ?? conversations[0]?.id ?? null;
 
   const { data: thread, reload: reloadThread } = usePoll<InboxThreadDetail>(
